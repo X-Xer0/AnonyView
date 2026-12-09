@@ -1,0 +1,83 @@
+{
+  "profile": {
+    "username": "fixtureuser",
+    "fullName": "Fixture User",
+    "biography": "Deterministic offline fixture.\nSecond line of bio.",
+    "profilePicUrl": "https://scontent.cdninstagram.com/fixture-avatar.jpg",
+    "followers": 1204,
+    "following": 87,
+    "mediaCount": 3,
+    "isPrivate": false,
+    "isVerified": true,
+    "hasStory": true,
+    "highlights": [
+      {
+        "id": "17900000000000001",
+        "title": "Travel",
+        "coverUrl": "https://scontent.cdninstagram.com/fixture-cover.jpg"
+      }
+    ],
+    "pageId": "17841400000000000",
+    "userId": "12345"
+  },
+  "posts": {
+    "items": [
+      {
+        "code": "FIXTUREPOST1",
+        "kind": "image",
+        "thumbnailUrl": "https://scontent.cdninstagram.com/fixture-1.jpg",
+        "permalink": "https://www.instagram.com/p/FIXTUREPOST1/",
+        "takenAt": 1760000000,
+        "likeCount": 42,
+        "commentCount": 3,
+        "carouselCount": null
+      },
+      {
+        "code": "FIXTUREREEL1",
+        "kind": "reel",
+        "thumbnailUrl": "https://scontent.cdninstagram.com/fixture-2.jpg",
+        "permalink": "https://www.instagram.com/reel/FIXTUREREEL1/",
+        "takenAt": 1760000100,
+        "likeCount": 900,
+        "commentCount": 12,
+        "carouselCount": null
+      }
+    ],
+    "endCursor": null,
+    "hasNextPage": false,
+    "partial": false
+  },
+  "reels": {
+    "items": [
+      {
+        "code": "FIXTUREREEL1",
+        "kind": "reel",
+        "thumbnailUrl": "https://scontent.cdninstagram.com/fixture-2.jpg",
+        "permalink": "https://www.instagram.com/reel/FIXTUREREEL1/",
+        "takenAt": 1760000100,
+        "likeCount": 900,
+        "commentCount": 12,
+        "carouselCount": null
+      }
+    ],
+    "endCursor": null,
+    "hasNextPage": false,
+    "partial": false
+  },
+  "post": {
+    "code": "FIXTUREPOST1",
+    "kind": "image",
+    "caption": "Fixture caption with a hashtag.",
+    "likeCount": 42,
+    "commentCount": 3,
+    "takenAt": 1760000000,
+    "items": [
+      {
+        "type": "image",
+        "url": "https://scontent.cdninstagram.com/fixture-1.jpg",
+        "width": 1080,
+        "height": 1080
+      }
+    ]
+  }
+}
