@@ -1,0 +1,8 @@
+node_modules/
+dist-ui/
+dist-server/
+.cache/
+.agent/driver.json
+.agent/artifacts/*
+!.agent/artifacts/.gitkeep
+pnpm-store-operation-locks/
