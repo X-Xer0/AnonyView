@@ -1,0 +1,23 @@
+== violation 1: boundary (domain imports node:fs) ==
+npm notice run anonyview@0.1.0 check:boundaries
+npm notice run node scripts/check-boundaries.mjs
+FAIL [boundary/domain-isolation] domain/username.ts:99 domain imports "node:fs". Domain code must stay pure so parsers and normalisers test offline. move I/O to infra/ and pass plain data into domain/
+FAIL check-boundaries · 1 violation(s) · fix listed per line · rerun: make verify
+exit=1
+== violation 2: suppression comment ==
+npm notice run anonyview@0.1.0 check:boundaries
+npm notice run node scripts/check-boundaries.mjs
+FAIL [no-suppressions] domain/normalize.ts:292 suppression comment found. Suppressions hide the failure this checker exists to surface. fix the violation instead; if unavoidable, record it in docs/agent-rules.md with an expiry
+FAIL check-boundaries · 1 violation(s) · fix listed per line · rerun: make verify
+exit=1
+== violation 3: banned construct (setTimeout in ui) ==
+npm notice run anonyview@0.1.0 check:boundaries
+npm notice run node scripts/check-boundaries.mjs
+FAIL [no-timers] ui/src/format.ts:19 setTimeout call. Timers patch races; the scheduler is the single pacing import. use infra/scheduler.ts (server) or a CSS animation (ui)
+FAIL check-boundaries · 1 violation(s) · fix listed per line · rerun: make verify
+exit=1
+== after fixes ==
+npm notice run anonyview@0.1.0 check:boundaries
+npm notice run node scripts/check-boundaries.mjs
+PASS check-boundaries · 0 violations
+exit=0
