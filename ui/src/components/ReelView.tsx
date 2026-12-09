@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { MediaDetailDTO, MediaSummary, ProfileDTO } from "../../../shared/types";
 import { api, mediaUrl } from "../api";
 import { formatCount } from "../format";
-import { CommentIcon, HeartIcon, ShareIcon, XIcon } from "./Icons";
+import { CommentIcon, HeartIcon, ShareIcon, VolumeOffIcon, VolumeOnIcon, XIcon } from "./Icons";
 
 interface Props {
   items: MediaSummary[];
@@ -25,6 +25,7 @@ function ReelPage({
 }) {
   const [detail, setDetail] = useState<MediaDetailDTO | null>(null);
   const [failed, setFailed] = useState(false);
+  const [muted, setMuted] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
@@ -47,11 +48,17 @@ function ReelPage({
     const video = videoRef.current;
     if (video === null) return;
     if (active) {
-      void video.play().catch(() => undefined);
+      video.muted = muted;
+      void video.play().catch(() => {
+        // Browsers block unmuted autoplay without engagement; fall back to muted playback.
+        setMuted(true);
+        video.muted = true;
+        void video.play().catch(() => undefined);
+      });
     } else {
       video.pause();
     }
-  }, [active, detail]);
+  }, [active, detail, muted]);
 
   const disabled = (): void => notify("Anonymous viewer — login actions are disabled.");
   const videoItem = detail?.items.find((i) => i.type === "video") ?? detail?.items[0];
@@ -59,7 +66,7 @@ function ReelPage({
   return (
     <div className="reel-page" data-code={item.code}>
       {videoItem !== undefined && videoItem.type === "video" ? (
-        <video ref={videoRef} src={mediaUrl(videoItem.url)} muted loop playsInline />
+        <video ref={videoRef} src={mediaUrl(videoItem.url)} loop playsInline />
       ) : (
         <img src={mediaUrl(item.thumbnailUrl)} alt="" />
       )}
@@ -79,6 +86,15 @@ function ReelPage({
         </button>
         <button type="button" className="icon-btn" onClick={disabled} aria-label="Share">
           <ShareIcon width={28} height={28} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label={muted ? "Unmute reel" : "Mute reel"}
+          onClick={() => setMuted((m) => !m)}
+        >
+          {muted ? <VolumeOffIcon width={28} height={28} /> : <VolumeOnIcon width={28} height={28} />}
+          <span>{muted ? "Muted" : "Sound"}</span>
         </button>
       </div>
       <div className="reel-caption">

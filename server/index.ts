@@ -4,12 +4,13 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertValidUsername, InputError } from "../domain/username.js";
-import { findMediaObject, toMediaDetail, toProfile } from "../domain/normalize.js";
+import { findMediaObject, iphoneStoryItems, toMediaDetail, toProfile } from "../domain/normalize.js";
 import { FileCache, TTL_MS, type CacheEntry } from "../infra/cache.js";
 import {
   firstPostsPage,
   getPostData,
   getProfileBundle,
+  getReelsMedia,
   postsPage,
   reelsPage,
   taggedPage,
@@ -23,6 +24,8 @@ import type {
   PageDTO,
   ProfileDTO,
   ProfileResponseDTO,
+  StoryItemDTO,
+  StoryResultDTO,
   TabName,
 } from "../shared/types.js";
 
@@ -43,6 +46,7 @@ interface FixtureData {
   posts: PageDTO;
   reels: PageDTO;
   post: MediaDetailDTO;
+  highlightItems: StoryItemDTO[];
 }
 
 const cache = new FileCache(path.join(ROOT, ".cache"));
@@ -224,7 +228,7 @@ app.get("/api/post/:code", async (c) => {
     const fixture = await loadFixture();
     return c.json({ post: fixture.post, source: "fixture", stale: false });
   }
-  const cached = await cache.get<MediaDetailDTO>(`post:${code}`);
+  const cached = await cache.get<MediaDetailDTO>(`post2:${code}`);
   if (cached !== null && isFresh(cached.fetchedAt, TTL_MS.post)) {
     return c.json({ post: cached.data, source: "cache", stale: false });
   }
@@ -238,7 +242,7 @@ app.get("/api/post/:code", async (c) => {
     if (detail.items.length === 0) {
       throw new UpstreamError("bad_response", "That post contained no playable media in its page data.");
     }
-    await cache.set(`post:${code}`, detail);
+    await cache.set(`post2:${code}`, detail);
     return c.json({ post: detail, source: "live", stale: false });
   } catch (err) {
     if (cached !== null && isStaleUsable(cached.fetchedAt) && err instanceof UpstreamError) {
@@ -252,21 +256,77 @@ app.get("/api/post/:code", async (c) => {
   }
 });
 
-const STORY_REASON =
-  "Stories need Instagram login. Logged-out sessions cannot fetch story items, so this viewer shows the story presence only.";
+async function reelsResult(
+  cacheKey: string,
+  reelId: string,
+  ttlMs: number,
+  emptyReason: string,
+): Promise<StoryResultDTO> {
+  const cached = await cache.get<StoryItemDTO[]>(cacheKey);
+  if (cached !== null && isFresh(cached.fetchedAt, ttlMs)) {
+    return cached.data.length > 0
+      ? { available: true, items: cached.data }
+      : { available: false, reason: emptyReason };
+  }
+  try {
+    const payload = await withRetryOnce(() => getReelsMedia(reelId));
+    const items = iphoneStoryItems(payload, reelId);
+    await cache.set(cacheKey, items);
+    return items.length > 0 ? { available: true, items } : { available: false, reason: emptyReason };
+  } catch (err) {
+    if (cached !== null && isStaleUsable(cached.fetchedAt) && cached.data.length > 0) {
+      return { available: true, items: cached.data };
+    }
+    const detail = err instanceof UpstreamError ? err.message : "Instagram did not return story items.";
+    return { available: false, reason: `${emptyReason} (${detail})` };
+  }
+}
+
+const STORY_EMPTY_REASON =
+  "No public story is accessible right now. Live stories often need login; highlights usually work without it.";
 
 app.get("/api/story/:username", async (c) => {
+  let username: string;
   try {
-    assertValidUsername(c.req.param("username"));
+    username = assertValidUsername(c.req.param("username"));
   } catch (err) {
     if (err instanceof InputError) return c.json(errBody("invalid_input", err.message), 400);
     throw err;
   }
-  return c.json({ available: false, reason: STORY_REASON });
+  if (FIXTURE_MODE) {
+    return c.json({ available: false, reason: STORY_EMPTY_REASON });
+  }
+  try {
+    const data = await resolveProfileData(username);
+    if (data.profile.isPrivate) {
+      return c.json({ available: false, reason: "This profile is private. Its story is not accessible without login." });
+    }
+    const result = await reelsResult(`story:${data.profile.userId}`, data.profile.userId, 60 * 1000, STORY_EMPTY_REASON);
+    return c.json(result);
+  } catch (err) {
+    if (err instanceof UpstreamError) {
+      return c.json({ available: false, reason: `${STORY_EMPTY_REASON} (${err.message})` });
+    }
+    throw err;
+  }
 });
 
-app.get("/api/highlight/:id", (c) => {
-  return c.json({ available: false, reason: "Highlight items need Instagram login. The cover above came from the public profile page." });
+app.get("/api/highlight/:id", async (c) => {
+  const id = c.req.param("id");
+  if (!/^\d{5,32}$/.test(id)) {
+    return c.json(errBody("invalid_input", "Invalid highlight id."), 400);
+  }
+  if (FIXTURE_MODE) {
+    const fixture = await loadFixture();
+    return c.json({ available: true, items: fixture.highlightItems });
+  }
+  const result = await reelsResult(
+    `highlight:${id}`,
+    `highlight:${id}`,
+    10 * 60 * 1000,
+    "Highlight items are not accessible right now. The cover came from the public profile page.",
+  );
+  return c.json(result);
 });
 
 app.get("/api/media", async (c) => {

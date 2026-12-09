@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { MediaSummary, ProfileDTO, TabName } from "../../../shared/types";
 import { api, ApiError, mediaUrl } from "../api";
 import { formatCount } from "../format";
-import { CarouselIcon, CommentIcon, GridIcon, HeartIcon, LockIcon, ReelsIcon, TagIcon, VerifiedIcon } from "./Icons";
+import { CarouselIcon, CommentIcon, ExpandIcon, GridIcon, HeartIcon, LockIcon, ReelsIcon, TagIcon, VerifiedIcon, XIcon } from "./Icons";
 
 export type StoryTarget =
   | { type: "story"; username: string; avatar: string }
@@ -43,6 +43,7 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
   const [error, setError] = useState<string | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const reqSeq = useRef(0);
+  const [showPic, setShowPic] = useState(false);
 
   const loadTab = useCallback(
     async (nextTab: TabName) => {
@@ -154,14 +155,14 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
         <button
           type="button"
           className={`avatar-ring${profile.hasStory && !profile.isPrivate ? " has-story" : " no-story"}`}
-          onClick={() => {
-            if (profile.hasStory && !profile.isPrivate) {
-              onStory({ type: "story", username: profile.username, avatar: profile.profilePicUrl });
-            }
-          }}
-          aria-label={profile.hasStory ? `View ${profile.username} story` : `${profile.username} profile picture`}
+          onClick={() => setShowPic(true)}
+          aria-label={`View ${profile.username} profile picture enlarged`}
+          title="View profile picture"
         >
           <img src={mediaUrl(profile.profilePicUrl)} alt={`${profile.username} profile`} />
+          <span className="avatar-expand" aria-hidden="true">
+            <ExpandIcon width={15} height={15} />
+          </span>
         </button>
         <div className="profile-meta">
           <div className="profile-title-row">
@@ -313,6 +314,42 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
       <p className="source-line">
         {source === "cache" ? (stale ? "Served from local cache (stale)" : "Served from local cache") : source === "fixture" ? "Offline fixture data" : "Fetched logged-out just now"}
       </p>
+      {showPic && (
+        <div
+          className="overlay pic-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${profile.username} profile picture`}
+          onClick={() => setShowPic(false)}
+        >
+          <button
+            type="button"
+            className="overlay-close"
+            onClick={() => setShowPic(false)}
+            aria-label="Close profile picture"
+          >
+            <XIcon />
+          </button>
+          <figure className="pic-viewer" onClick={(e) => e.stopPropagation()}>
+            <img src={mediaUrl(profile.profilePicUrl)} alt={`${profile.username} profile picture enlarged`} />
+            <figcaption>
+              <span>@{profile.username}</span>
+              {profile.hasStory && !profile.isPrivate && (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => {
+                    setShowPic(false);
+                    onStory({ type: "story", username: profile.username, avatar: profile.profilePicUrl });
+                  }}
+                >
+                  View story
+                </button>
+              )}
+            </figcaption>
+          </figure>
+        </div>
+      )}
     </div>
   );
 }

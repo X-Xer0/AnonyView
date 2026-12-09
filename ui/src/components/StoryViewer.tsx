@@ -77,7 +77,7 @@ export function StoryViewer({ target, onClose }: Props) {
               <span>{target.username}</span>
             </div>
             {current.type === "video" ? (
-              <video className="story-media" src={mediaUrl(current.url)} autoPlay muted playsInline loop />
+              <video className="story-media" src={mediaUrl(current.url)} autoPlay playsInline loop />
             ) : (
               <img className="story-media" src={mediaUrl(current.url)} alt="" />
             )}

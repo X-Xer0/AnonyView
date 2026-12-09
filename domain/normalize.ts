@@ -6,6 +6,7 @@ import type {
   MediaSummary,
   PageDTO,
   ProfileDTO,
+  StoryItemDTO,
 } from "../shared/types.js";
 
 export type Obj = Record<string, unknown>;
@@ -131,16 +132,66 @@ function mediaKind(node: Obj): MediaKind {
   return "image";
 }
 
+/** Logged-out candidates often carry only a url: width lives in the `stp` size segment (s1080x1080, p720x720). No size segment means the original rendition. */
+export function candidateWidth(url: string, explicit: unknown): number {
+  const fromField = asNum(explicit);
+  if (fromField !== null) return fromField;
+  const stp = /[?&]stp=([^&]+)/.exec(url)?.[1] ?? "";
+  const sized = /(\d{2,5})x\d{2,5}/.exec(stp);
+  if (sized?.[1] !== undefined) return Number(sized[1]);
+  return Number.POSITIVE_INFINITY;
+}
+
+function isCropVariant(url: string): boolean {
+  const stp = /[?&]stp=([^&]+)/.exec(url)?.[1] ?? "";
+  return /^c\d/.test(stp);
+}
+
+interface Candidate {
+  url: string;
+  width: number | null;
+  height: number | null;
+}
+
+function toCandidates(list: unknown): Candidate[] {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter(isObj)
+    .map((c) => ({
+      url: asStr(c["url"]),
+      width: asNum(c["width"]) ?? candidateWidth(asStr(c["url"]), undefined),
+      height: asNum(c["height"]),
+    }))
+    .filter((c) => c.url.length > 0);
+}
+
+function pickLargest(cands: Candidate[]): Candidate | null {
+  let best: Candidate | null = null;
+  for (const cand of cands) {
+    if (best === null) {
+      best = cand;
+      continue;
+    }
+    const candW = cand.width ?? 0;
+    const bestW = best.width ?? 0;
+    if (candW > bestW) {
+      best = cand;
+    } else if (candW === bestW && isCropVariant(best.url) && !isCropVariant(cand.url)) {
+      best = cand;
+    }
+  }
+  return best;
+}
+
 function deepThumbnail(node: Obj): string {
   const direct = asStr(node["display_uri"]) || asStr(node["display_url"]) || asStr(node["thumbnail_url"]);
   if (direct.length > 0) return direct;
   const images = node["image_versions2"];
-  if (isObj(images) && Array.isArray(images["candidates"])) {
-    const cands = images["candidates"] as unknown[];
-    const sized = cands.filter(isObj);
-    sized.sort((a, b) => (asNum(a["width"]) ?? 0) - (asNum(b["width"]) ?? 0));
-    const mid = sized[Math.floor(sized.length / 2)];
-    if (mid) return asStr(mid["url"]);
+  if (isObj(images)) {
+    const cands = toCandidates(images["candidates"]);
+    cands.sort((a, b) => (a.width ?? 0) - (b.width ?? 0));
+    const mid = cands[Math.floor(cands.length / 2)];
+    if (mid) return mid.url;
   }
   return "";
 }
@@ -189,28 +240,9 @@ export function timelineConnection(datas: Obj[], user: Obj): Obj | null {
   return findConnection(datas, user, "polaris_ordered_timeline_connection");
 }
 
-interface Candidate {
-  url: string;
-  width: number | null;
-  height: number | null;
-}
-
-function candidates(list: unknown, pick: "largest" | "mid"): Candidate | null {
-  if (!Array.isArray(list)) return null;
-  const cands = list.filter(isObj).map((c) => ({
-    url: asStr(c["url"]),
-    width: asNum(c["width"]),
-    height: asNum(c["height"]),
-  })).filter((c) => c.url.length > 0);
-  if (cands.length === 0) return null;
-  cands.sort((a, b) => (a.width ?? 0) - (b.width ?? 0));
-  if (pick === "largest") return cands[cands.length - 1] ?? null;
-  return cands[Math.floor(cands.length / 2)] ?? null;
-}
-
 function imageItem(node: Obj): MediaItemDTO | null {
   const images = node["image_versions2"];
-  const cand = isObj(images) ? candidates(images["candidates"], "largest") : null;
+  const cand = isObj(images) ? pickLargest(toCandidates(images["candidates"])) : null;
   if (cand !== null) return { type: "image", url: cand.url, width: cand.width, height: cand.height };
   const direct = asStr(node["display_uri"]) || asStr(node["display_url"]);
   if (direct.length > 0) return { type: "image", url: direct, width: null, height: null };
@@ -218,11 +250,30 @@ function imageItem(node: Obj): MediaItemDTO | null {
 }
 
 function videoItem(node: Obj): MediaItemDTO | null {
-  const cand = candidates(node["video_versions"], "largest");
+  const cand = pickLargest(toCandidates(node["video_versions"]));
   if (cand !== null) return { type: "video", url: cand.url, width: cand.width, height: cand.height };
   const direct = asStr(node["video_url"]);
   if (direct.length > 0) return { type: "video", url: direct, width: null, height: null };
   return null;
+}
+
+/** Normalise items from the mobile reels_media payload (`reels.<id>.items`). Never throws. */
+export function iphoneStoryItems(payload: unknown, reelId: string): StoryItemDTO[] {
+  if (!isObj(payload)) return [];
+  const reels = payload["reels"];
+  if (!isObj(reels)) return [];
+  const reel = reels[reelId];
+  if (!isObj(reel) || !Array.isArray(reel["items"])) return [];
+  const out: StoryItemDTO[] = [];
+  for (const raw of reel["items"] as unknown[]) {
+    if (!isObj(raw)) continue;
+    const video = videoItem(raw);
+    const image = imageItem(raw);
+    const best = video ?? image;
+    if (best === null) continue;
+    out.push({ type: best.type, url: best.url, takenAt: asNum(raw["taken_at"]) });
+  }
+  return out;
 }
 
 function captionText(node: Obj): string {

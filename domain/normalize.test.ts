@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  candidateWidth,
   extractPageData,
   findMediaObject,
+  iphoneStoryItems,
   mergeUserBlocks,
   timelineConnection,
   toMediaDetail,
@@ -172,6 +174,89 @@ describe("toMediaDetail", () => {
   it("finds the media object inside nested page data", () => {
     const datas = [{ xig_media: { deep: [reelNode] } }];
     expect(findMediaObject(datas)?.["code"]).toBe("REEL1");
+  });
+});
+
+describe("logged-out rendition choice", () => {
+  const cdn = (stp: string): string => `https://scontent.cdninstagram.com/x.jpg?stp=${stp}&_nc_cat=1`;
+
+  it("parses width from the stp size segment when the field is absent", () => {
+    expect(candidateWidth(cdn("dst-jpg_e35_s1080x1080_tt6"), undefined)).toBe(1080);
+    expect(candidateWidth(cdn("dst-jpg_e35_p720x720_tt6"), undefined)).toBe(720);
+    expect(candidateWidth(cdn("dst-jpg_e35_tt6"), undefined)).toBe(Number.POSITIVE_INFINITY);
+    expect(candidateWidth(cdn("dst-jpg_e35_s150x150_tt6"), 640)).toBe(640);
+  });
+
+  it("picks the original rendition, not the last 150px candidate", () => {
+    const node = {
+      __typename: "XIGPolarisImageMedia",
+      code: "IMG1",
+      media_type: 1,
+      image_versions2: {
+        candidates: [
+          { url: cdn("dst-jpg_e35_tt6") },
+          { url: cdn("dst-jpg_e35_s1080x1080_tt6") },
+          { url: cdn("dst-jpg_e35_s640x640_tt6") },
+          { url: cdn("dst-jpg_e35_s150x150_tt6") },
+        ],
+      },
+    };
+    const detail = toMediaDetail(node);
+    expect(detail.items[0]?.url).toBe(cdn("dst-jpg_e35_tt6"));
+  });
+
+  it("picks the largest sized rendition when no original exists", () => {
+    const node = {
+      __typename: "XIGPolarisImageMedia",
+      code: "IMG2",
+      media_type: 1,
+      image_versions2: {
+        candidates: [
+          { url: cdn("dst-jpg_e35_s320x320_tt6") },
+          { url: cdn("c0.138.1074.1074a_dst-jpg_e35_s1080x1080_tt6") },
+          { url: cdn("dst-jpg_e35_s1080x1080_tt6") },
+        ],
+      },
+    };
+    const detail = toMediaDetail(node);
+    expect(detail.items[0]?.url).toBe(cdn("dst-jpg_e35_s1080x1080_tt6"));
+  });
+});
+
+describe("iphoneStoryItems", () => {
+  it("maps video and image items and skips empty ones", () => {
+    const payload = {
+      reels: {
+        "highlight:42": {
+          items: [
+            {
+              pk: "1",
+              media_type: 2,
+              taken_at: 1760000000,
+              image_versions2: { candidates: [{ url: "https://scontent.cdninstagram.com/p.jpg", width: 640, height: 1136 }] },
+              video_versions: [{ url: "https://scontent.cdninstagram.com/v.mp4", width: 720, height: 1280 }],
+            },
+            {
+              pk: "2",
+              media_type: 1,
+              taken_at: 1760000100,
+              image_versions2: { candidates: [{ url: "https://scontent.cdninstagram.com/i.jpg", width: 1080, height: 1920 }] },
+            },
+            { pk: "3", media_type: 1 },
+          ],
+        },
+      },
+    };
+    const items = iphoneStoryItems(payload, "highlight:42");
+    expect(items).toHaveLength(2);
+    expect(items[0]).toEqual({ type: "video", url: "https://scontent.cdninstagram.com/v.mp4", takenAt: 1760000000 });
+    expect(items[1]?.type).toBe("image");
+  });
+
+  it("returns empty for missing reels without throwing", () => {
+    expect(iphoneStoryItems({}, "highlight:1")).toEqual([]);
+    expect(iphoneStoryItems(null, "highlight:1")).toEqual([]);
+    expect(iphoneStoryItems({ reels: {} }, "42")).toEqual([]);
   });
 });
 

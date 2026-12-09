@@ -241,6 +241,67 @@ export async function taggedPage(userId: string, username: string, after: string
   throw new UpstreamError("bad_response", "Tagged tab uses the legacy query hash, which logged-out sessions refuse.");
 }
 
+function iphoneHeaders(): Record<string, string> {
+  return {
+    "User-Agent":
+      "Instagram 361.0.0.35.82 (iPad13,8; iOS 18_0; en_US; en-US; scale=2.00; 2048x2732; 674117118) AppleWebKit/420+",
+    "x-ads-opt-out": "1",
+    "x-bloks-is-panorama-enabled": "true",
+    "x-bloks-version-id": "16b7bd25c6c06886d57c4d455265669345a2d96625385b8ee30026ac2dc5ed97",
+    "x-fb-client-ip": "True",
+    "x-fb-connection-type": "wifi",
+    "x-fb-http-engine": "Liger",
+    "x-fb-server-cluster": "True",
+    "x-fb": "1",
+    "x-ig-abr-connection-speed-kbps": "2",
+    "x-ig-app-id": "124024574287414",
+    "x-ig-app-locale": "en-US",
+    "x-ig-bandwidth-speed-kbps": "0.000",
+    "x-ig-capabilities": "36r/F/8=",
+    "x-ig-connection-speed": "8192kbps",
+    "x-ig-connection-type": "WiFi",
+    "x-ig-device-locale": "en-US",
+    "x-ig-mapped-locale": "en-US",
+    "x-ig-timezone-offset": "0",
+    "x-ig-www-claim": "0",
+    "x-pigeon-session-id": crypto.randomUUID(),
+    "x-pigeon-rawclienttime": `${Date.now() / 1000}`,
+    "x-tigon-is-retry": "False",
+    "x-whatsapp": "0",
+  };
+}
+
+/**
+ * Highlights (reel id `highlight:<id>`) and stories (reel id `<userid>`) via the mobile
+ * reels_media route. Logged-out highlight items return 200 with homepage cookies;
+ * story items return empty unless a public story is live. Spike-verified 2026-12-09.
+ */
+export async function getReelsMedia(reelId: string): Promise<Obj> {
+  return gate.run(`reels-media:${reelId}`, async () => {
+    const tokens = await webTokens();
+    let res: Response;
+    try {
+      res = await fetch(`${HOST}/api/v1/feed/reels_media/?reel_ids=${encodeURIComponent(reelId)}`, {
+        headers: { ...iphoneHeaders(), Cookie: tokens.cookie },
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+    } catch (err) {
+      throw new UpstreamError("bad_response", `Reels media request failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (res.status === 429) {
+      throw new UpstreamError("rate_limited", "Instagram rate-limited this address.", retryAfterMs(res));
+    }
+    if (!res.ok) {
+      throw new UpstreamError("bad_response", `Reels media returned HTTP ${res.status}.`);
+    }
+    const json = (await res.json()) as unknown;
+    if (typeof json !== "object" || json === null) {
+      throw new UpstreamError("bad_response", "Reels media returned a non-object payload.");
+    }
+    return json as Obj;
+  });
+}
+
 export async function withRetryOnce<T>(task: () => Promise<T>): Promise<T> {
   try {
     return await task();

@@ -64,6 +64,13 @@
     "hasNextPage": false,
     "partial": false
   },
+  "highlightItems": [
+    {
+      "type": "image",
+      "url": "https://scontent.cdninstagram.com/fixture-cover.jpg",
+      "takenAt": 1760000500
+    }
+  ],
   "post": {
     "code": "FIXTUREPOST1",
     "kind": "image",
