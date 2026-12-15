@@ -20,6 +20,26 @@ Built mode:
 npm run build && npm start                   # then http://127.0.0.1:8787
 ```
 
+## Launch from rofi / app launcher (Linux)
+
+```bash
+scripts/launcher/install.sh
+```
+
+This installs an **AnonyView** desktop entry (`~/.local/share/applications/`)
+and an `anonyview` command (`~/.local/bin/`). Type `AnonyView` in rofi and
+press Enter: the server starts in the background (rebuilding first if sources
+changed) and Brave opens the UI in a dedicated app window with its own
+profile (`~/.local/share/anonyview/brave-profile`). **Closing that Brave
+window stops the server and all background processes.** Launching again
+while it is open just opens another window. Manual stop at any time:
+
+```bash
+anonyview stop
+```
+
+Overrides: `ANONYVIEW_PORT`, `ANONYVIEW_BROWSER`, `ANONYVIEW_BRAVE_PROFILE`.
+
 ## Commands
 
 | Command | What it does |
