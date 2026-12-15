@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { MediaSummary, ProfileDTO, TabName } from "../../shared/types";
+import { assertValidUsername, InputError, parseCode, parseInput, safeDecodeSegment } from "../../shared/input";
 import { api } from "./api";
 import { HistoryIcon, HomeIcon, ReelsIcon, SearchIcon, UserIcon } from "./components/Icons";
 import { PostModal } from "./components/PostModal";
@@ -10,27 +11,43 @@ import { StoryViewer } from "./components/StoryViewer";
 type Route =
   | { name: "home" }
   | { name: "profile"; username: string; tab: TabName }
-  | { name: "post"; code: string; kind: "post" | "reel" };
+  | { name: "post"; code: string; kind: "post" | "reel" }
+  | { name: "invalid" };
 
 function routeFromPath(pathname: string): Route {
   const parts = pathname.split("/").filter((s) => s.length > 0);
   const first = parts[0] ?? "";
-  if (first === "u" && parts[1] !== undefined) {
-    const tab: TabName = parts[2] === "reels" ? "reels" : parts[2] === "tagged" ? "tagged" : "posts";
-    return { name: "profile", username: decodeURIComponent(parts[1]), tab };
+  try {
+    if (first === "u" && parts[1] !== undefined) {
+      const tab: TabName = parts[2] === "reels" ? "reels" : parts[2] === "tagged" ? "tagged" : "posts";
+      return { name: "profile", username: assertValidUsername(safeDecodeSegment(parts[1])), tab };
+    }
+    if ((first === "p" || first === "reel" || first === "reels") && parts[1] !== undefined) {
+      return { name: "post", code: parseCode(safeDecodeSegment(parts[1]), "post"), kind: first === "p" ? "post" : "reel" };
+    }
+  } catch (err) {
+    if (err instanceof InputError) return { name: "invalid" };
+    return { name: "invalid" };
   }
-  if ((first === "p" || first === "reel" || first === "reels") && parts[1] !== undefined) {
-    return { name: "post", code: parts[1], kind: first === "p" ? "post" : "reel" };
-  }
-  return { name: "home" };
+  if (pathname === "/" || pathname === "") return { name: "home" };
+  return first.length === 0 ? { name: "home" } : { name: "invalid" };
 }
 
 function pathFor(route: Route): string {
   if (route.name === "profile") {
-    return route.tab === "posts" ? `/u/${route.username}` : `/u/${route.username}/${route.tab}`;
+    const user = encodeURIComponent(route.username);
+    return route.tab === "posts" ? `/u/${user}` : `/u/${user}/${route.tab}`;
   }
-  if (route.name === "post") return route.kind === "reel" ? `/reel/${route.code}` : `/p/${route.code}`;
+  if (route.name === "post") {
+    return route.kind === "reel" ? `/reel/${encodeURIComponent(route.code)}` : `/p/${encodeURIComponent(route.code)}`;
+  }
   return "/";
+}
+
+interface PostOrigin {
+  username: string;
+  tab: TabName;
+  avatar: string;
 }
 
 export function App() {
@@ -39,22 +56,24 @@ export function App() {
   const [recent, setRecent] = useState<string[]>([]);
   const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
   const [lastUsername, setLastUsername] = useState<string | null>(null);
-  const [lastAvatar, setLastAvatar] = useState("");
+  const [postOrigin, setPostOrigin] = useState<PostOrigin | null>(null);
   const [reelsState, setReelsState] = useState<{ items: MediaSummary[]; profile: ProfileDTO; startCode: string } | null>(null);
   const [storyTarget, setStoryTarget] = useState<StoryTarget | null>(null);
-  const searchRef = useRef<HTMLInputElement | null>(null);
+  const searchRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const toastSeq = useRef(0);
 
   const notify = useCallback((message: string) => {
-    setToast({ id: Date.now(), message });
+    toastSeq.current += 1;
+    setToast({ id: toastSeq.current, message });
   }, []);
 
-  const navigate = useCallback((next: Route) => {
+  const navigate = useCallback((next: Route, opts?: { preserveScroll?: boolean }) => {
     const target = pathFor(next);
     if (target !== window.location.pathname) {
-      window.history.pushState({}, "", target);
+      window.history.pushState({ aview: true }, "", target);
     }
     setRoute(next);
-    window.scrollTo({ top: 0 });
+    if (opts?.preserveScroll !== true) window.scrollTo({ top: 0 });
   }, []);
 
   useEffect(() => {
@@ -63,15 +82,30 @@ export function App() {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
+  // Transient overlays never outlive the route that spawned them.
   useEffect(() => {
+    setReelsState(null);
+    setStoryTarget(null);
+  }, [route]);
+
+  useEffect(() => {
+    const controller = new AbortController();
     api
-      .recent()
+      .recent(controller.signal)
       .then(setRecent)
       .catch(() => undefined);
+    return () => controller.abort();
   }, [route]);
 
   useEffect(() => {
     if (route.name === "profile") setLastUsername(route.username);
+  }, [route]);
+
+  useEffect(() => {
+    if (route.name === "profile") document.title = `@${route.username} · AnonyView`;
+    else if (route.name === "post") document.title = `${route.code} · AnonyView`;
+    else if (route.name === "invalid") document.title = "Bad link · AnonyView";
+    else document.title = "AnonyView — anonymous Instagram viewer";
   }, [route]);
 
   const overlayOpen = route.name === "post" || reelsState !== null || storyTarget !== null;
@@ -83,36 +117,20 @@ export function App() {
   }, [overlayOpen]);
 
   const submitSearch = (raw: string): void => {
-    const value = raw.trim();
-    if (value.length === 0) {
-      notify("Enter a username or an Instagram URL.");
+    let parsed: ReturnType<typeof parseInput>;
+    try {
+      parsed = parseInput(raw);
+    } catch (err) {
+      notify(err instanceof InputError ? err.message : "Could not parse that input.");
       return;
     }
-    const looksLikeUrl = /^https?:\/\//i.test(value) || value.toLowerCase().includes("instagram.com");
-    if (looksLikeUrl) {
-      const withScheme = /^https?:\/\//i.test(value) ? value : `https://${value}`;
-      try {
-        const url = new URL(withScheme);
-        const parts = url.pathname.split("/").filter((s) => s.length > 0);
-        const first = parts[0] ?? "";
-        if ((first === "p" || first === "reel" || first === "reels") && parts[1] !== undefined) {
-          navigate({ name: "post", code: parts[1], kind: first === "p" ? "post" : "reel" });
-          return;
-        }
-        const userPart = first === "stories" ? (parts[1] ?? "") : first;
-        if (userPart.length > 0) {
-          navigate({ name: "profile", username: decodeURIComponent(userPart).toLowerCase(), tab: "posts" });
-          return;
-        }
-      } catch {
-        notify("Could not parse that URL.");
-        return;
-      }
-      notify("That URL does not name a profile, post, or reel.");
-      return;
+    if (parsed.kind === "profile") {
+      setPostOrigin(null);
+      navigate({ name: "profile", username: parsed.username, tab: "posts" });
+    } else {
+      setPostOrigin(null);
+      navigate({ name: "post", code: parsed.code, kind: parsed.kind });
     }
-    const username = value.replace(/^@/, "").toLowerCase();
-    navigate({ name: "profile", username, tab: "posts" });
   };
 
   const openReelsTab = (): void => {
@@ -133,9 +151,33 @@ export function App() {
     navigate({ name: "profile", username, tab: "posts" });
   };
 
+  const goRecent = (): void => {
+    if (route.name !== "home") navigate({ name: "home" });
+    window.requestAnimationFrame(() => {
+      document.getElementById("recent-section")?.scrollIntoView({ block: "start" });
+    });
+  };
+
   const focusSearch = (): void => {
-    searchRef.current?.focus();
-    searchRef.current?.select();
+    for (const id of ["rail-search", "top-search", "home-search"]) {
+      const el = searchRefs.current[id];
+      if (el !== undefined && el !== null && el.offsetParent !== null) {
+        el.focus();
+        el.select();
+        return;
+      }
+    }
+  };
+
+  const closePost = (): void => {
+    const state: unknown = window.history.state;
+    if (isRecord(state) && state["aview"] === true && window.history.length > 1) {
+      window.history.back();
+    } else if (postOrigin !== null) {
+      navigate({ name: "profile", username: postOrigin.username, tab: postOrigin.tab });
+    } else {
+      navigate({ name: "home" });
+    }
   };
 
   const searchForm = (id: string) => (
@@ -152,7 +194,9 @@ export function App() {
       </label>
       <input
         id={id}
-        ref={id === "rail-search" ? searchRef : undefined}
+        ref={(el) => {
+          searchRefs.current[id] = el;
+        }}
         value={search}
         onChange={(e) => setSearch(e.target.value)}
         placeholder="@username or profile URL"
@@ -165,13 +209,20 @@ export function App() {
     </form>
   );
 
-  const profileUsername = route.name === "profile" ? route.username : lastUsername;
+  const profileUsername =
+    route.name === "profile" ? route.username : route.name === "post" ? (postOrigin?.username ?? null) : null;
+  const underlyingTab: TabName = route.name === "profile" ? route.tab : (postOrigin?.tab ?? "posts");
   const navItems = [
     { label: "Home", Icon: HomeIcon, active: route.name === "home", onClick: () => navigate({ name: "home" }) },
     { label: "Search", Icon: SearchIcon, active: false, onClick: focusSearch },
     { label: "Reels", Icon: ReelsIcon, active: route.name === "profile" && route.tab === "reels", onClick: openReelsTab },
-    { label: "Recently viewed", Icon: HistoryIcon, active: false, onClick: () => navigate({ name: "home" }) },
-    { label: "Profile", Icon: UserIcon, active: false, onClick: openLastProfile },
+    { label: "Recently viewed", Icon: HistoryIcon, active: false, onClick: goRecent },
+    {
+      label: "Profile",
+      Icon: UserIcon,
+      active: route.name === "profile" || route.name === "post",
+      onClick: openLastProfile,
+    },
   ];
 
   return (
@@ -183,7 +234,13 @@ export function App() {
         <div className="rail-search">{searchForm("rail-search")}</div>
         <nav className="rail-nav" aria-label="Primary">
           {navItems.map(({ label, Icon, active, onClick }) => (
-            <button key={label} type="button" className={`rail-item${active ? " active" : ""}`} onClick={onClick}>
+            <button
+              key={label}
+              type="button"
+              className={`rail-item${active ? " active" : ""}`}
+              onClick={onClick}
+              aria-current={active ? "page" : undefined}
+            >
               <Icon /> {label}
             </button>
           ))}
@@ -194,12 +251,7 @@ export function App() {
       </aside>
 
       <header className="topbar">
-        <button
-          type="button"
-          className="wordmark"
-          onClick={() => navigate({ name: "home" })}
-          aria-label="AnonyView home"
-        >
+        <button type="button" className="wordmark" onClick={() => navigate({ name: "home" })} aria-label="AnonyView home">
           anonyview
         </button>
         {searchForm("top-search")}
@@ -213,7 +265,7 @@ export function App() {
               <p>Enter a username or a full Instagram URL. No login. Public profiles only.</p>
               {searchForm("home-search")}
               {recent.length > 0 && (
-                <section className="recent" aria-label="Recently viewed">
+                <section className="recent" id="recent-section" aria-label="Recently viewed">
                   <h2>Recently viewed</h2>
                   <div className="recent-list">
                     {recent.map((u) => (
@@ -226,17 +278,31 @@ export function App() {
               )}
             </div>
           )}
-          {profileUsername !== null && route.name !== "home" && (
+          {route.name === "invalid" && (
+            <div className="state-box" role="alert">
+              <h2>That link does not look right</h2>
+              <p>The URL does not name a valid profile, post, or reel.</p>
+              <button type="button" className="btn-secondary" onClick={() => navigate({ name: "home" })}>
+                Go home
+              </button>
+            </div>
+          )}
+          {profileUsername !== null && (
             <ProfileView
+              key={profileUsername}
               username={profileUsername}
-              initialTab={route.name === "profile" ? route.tab : "posts"}
+              tab={underlyingTab}
+              onTabChange={(nextTab) => {
+                if (route.name === "profile") navigate({ name: "profile", username: route.username, tab: nextTab }, { preserveScroll: true });
+              }}
               notify={notify}
               onOpenPost={(code, kind, avatar) => {
-                setLastAvatar(avatar);
+                setPostOrigin({ username: profileUsername, tab: underlyingTab, avatar });
                 navigate({ name: "post", code, kind });
               }}
               onOpenReels={(items, profile, startCode) => setReelsState({ items, profile, startCode })}
               onStory={setStoryTarget}
+              suspended={route.name === "post"}
             />
           )}
         </div>
@@ -244,7 +310,14 @@ export function App() {
 
       <nav className="bottomnav" aria-label="Primary mobile">
         {navItems.map(({ label, Icon, active, onClick }) => (
-          <button key={label} type="button" className={active ? "active" : ""} onClick={onClick} aria-label={label}>
+          <button
+            key={label}
+            type="button"
+            className={active ? "active" : ""}
+            onClick={onClick}
+            aria-label={label}
+            aria-current={active ? "page" : undefined}
+          >
             <Icon />
           </button>
         ))}
@@ -254,10 +327,10 @@ export function App() {
         <PostModal
           code={route.code}
           kind={route.kind}
-          username={profileUsername ?? ""}
-          avatar={lastAvatar}
+          username={postOrigin?.username ?? ""}
+          avatar={postOrigin?.avatar ?? ""}
           notify={notify}
-          onClose={() => window.history.back()}
+          onClose={closePost}
         />
       )}
       {reelsState !== null && (
@@ -277,4 +350,8 @@ export function App() {
       )}
     </div>
   );
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }

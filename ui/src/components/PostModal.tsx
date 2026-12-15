@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { MediaDetailDTO } from "../../../shared/types";
 import { api, ApiError, LOGIN_DISABLED, mediaUrl } from "../api";
 import { formatCount, formatDate } from "../format";
 import { BookmarkIcon, ChevronLeft, ChevronRight, CommentIcon, HeartIcon, ShareIcon, XIcon } from "./Icons";
+import { MediaImage } from "./MediaImage";
+import { useDialog } from "./useDialog";
 
 interface Props {
   code: string;
@@ -17,41 +19,54 @@ export function PostModal({ code, kind, username, avatar, notify, onClose }: Pro
   const [post, setPost] = useState<MediaDetailDTO | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [index, setIndex] = useState(0);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  useDialog(dialogRef, onClose);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     setPost(null);
     setError(null);
     setIndex(0);
     api
-      .post(code, kind)
+      .post(code, kind, controller.signal)
       .then((detail) => {
-        if (!cancelled) setPost(detail);
+        setPost(detail);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof ApiError ? err.message : "Could not load this post.");
+        if (err instanceof ApiError && err.code === "aborted") return;
+        setError(err instanceof ApiError ? err.message : "Could not load this post.");
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [code, kind]);
+    return () => controller.abort();
+  }, [code, kind, retryNonce]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === "Escape") onClose();
       if (post === null) return;
       if (e.key === "ArrowRight") setIndex((i) => Math.min(i + 1, post.items.length - 1));
       if (e.key === "ArrowLeft") setIndex((i) => Math.max(i - 1, 0));
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, post]);
+  }, [post]);
+
+  // Video autoplay: try sound first; browsers that block it get a muted start (controls remain).
+  useEffect(() => {
+    const video = videoRef.current;
+    if (video === null) return;
+    video.play().catch(() => {
+      video.muted = true;
+      video.play().catch(() => undefined);
+    });
+  }, [post, index]);
 
   const disabled = (): void => notify(LOGIN_DISABLED);
   const item = post?.items[index];
+  const dateLabel = formatDate(post?.takenAt ?? null);
 
   return (
-    <div className="overlay" role="dialog" aria-modal="true" aria-label="Post">
+    <div className="overlay" role="dialog" aria-modal="true" aria-label="Post" ref={dialogRef} onClick={onClose}>
       <button type="button" className="overlay-close" onClick={onClose} aria-label="Close post">
         <XIcon />
       </button>
@@ -61,24 +76,43 @@ export function PostModal({ code, kind, username, avatar, notify, onClose }: Pro
             <div className="state-box" role="alert">
               <h2>Post unavailable</h2>
               <p>{error}</p>
+              <button type="button" className="btn-secondary" onClick={() => setRetryNonce((n) => n + 1)}>
+                Try again
+              </button>
             </div>
           )}
           {post === null && error === null && <p style={{ color: "#fff" }}>Loading post…</p>}
+          {post !== null && post.items.length === 0 && error === null && (
+            <div className="state-box">
+              <h2>No playable media</h2>
+              <p>This post contained no image or video that logged-out viewing can reach.</p>
+            </div>
+          )}
           {item !== undefined &&
             (item.type === "video" ? (
-              <video key={item.url} src={mediaUrl(item.url)} controls autoPlay playsInline loop />
+              <video key={item.url} ref={videoRef} src={mediaUrl(item.url)} controls playsInline loop />
             ) : (
-              <img key={item.url} src={mediaUrl(item.url)} alt="" />
+              <MediaImage key={item.url} src={mediaUrl(item.url)} alt={username.length > 0 ? `Post by ${username}` : "Post"} />
             ))}
           {post !== null && post.items.length > 1 && (
             <>
               {index > 0 && (
-                <button type="button" className="carousel-btn prev" onClick={() => setIndex(index - 1)} aria-label="Previous item">
+                <button
+                  type="button"
+                  className="carousel-btn prev"
+                  onClick={() => setIndex((i) => Math.max(i - 1, 0))}
+                  aria-label="Previous item"
+                >
                   <ChevronLeft width={20} height={20} />
                 </button>
               )}
               {index < post.items.length - 1 && (
-                <button type="button" className="carousel-btn next" onClick={() => setIndex(index + 1)} aria-label="Next item">
+                <button
+                  type="button"
+                  className="carousel-btn next"
+                  onClick={() => setIndex((i) => Math.min(i + 1, post.items.length - 1))}
+                  aria-label="Next item"
+                >
                   <ChevronRight width={20} height={20} />
                 </button>
               )}
@@ -87,24 +121,33 @@ export function PostModal({ code, kind, username, avatar, notify, onClose }: Pro
                   <span key={i} className={i === index ? "on" : ""} />
                 ))}
               </div>
+              <span className="sr-only" aria-live="polite">
+                Item {index + 1} of {post.items.length}
+              </span>
             </>
           )}
         </div>
         <aside className="post-side">
-          <div className="post-side-head">
-            {avatar.length > 0 && <img src={mediaUrl(avatar)} alt="" />}
-            <span>{username}</span>
-            <span style={{ color: "var(--muted)", fontWeight: 400 }}>•</span>
-            <button type="button" onClick={disabled} style={{ border: 0, background: "none", color: "var(--accent)", fontWeight: 600, padding: 0 }}>
-              Follow
-            </button>
-          </div>
+          {username.length > 0 && (
+            <div className="post-side-head">
+              {avatar.length > 0 && <MediaImage src={mediaUrl(avatar)} alt="" />}
+              <span>{username}</span>
+              <span style={{ color: "var(--muted)", fontWeight: 400 }}>•</span>
+              <button
+                type="button"
+                onClick={disabled}
+                style={{ border: 0, background: "none", color: "var(--accent)", fontWeight: 600, padding: 0 }}
+              >
+                Follow
+              </button>
+            </div>
+          )}
           <div className="post-caption">
             {post === null ? (
               <span style={{ color: "var(--muted)" }}>Loading…</span>
             ) : post.caption.length > 0 ? (
               <>
-                <span className="who">{username} </span>
+                {username.length > 0 && <span className="who">{username} </span>}
                 {post.caption}
               </>
             ) : (
@@ -113,11 +156,13 @@ export function PostModal({ code, kind, username, avatar, notify, onClose }: Pro
           </div>
           <p className="post-note">Comments need login in the anonymous viewer.</p>
           <div className="post-actions">
-            {([
-              ["Like", HeartIcon],
-              ["Comment", CommentIcon],
-              ["Share", ShareIcon],
-            ] as const).map(([label, Icon]) => (
+            {(
+              [
+                ["Like", HeartIcon],
+                ["Comment", CommentIcon],
+                ["Share", ShareIcon],
+              ] as const
+            ).map(([label, Icon]) => (
               <button key={label} type="button" className="icon-btn" onClick={disabled} aria-label={label}>
                 <Icon />
               </button>
@@ -129,7 +174,7 @@ export function PostModal({ code, kind, username, avatar, notify, onClose }: Pro
           </div>
           <div className="post-counts">
             {post !== null && post.likeCount !== null && <span>{formatCount(post.likeCount)} likes</span>}
-            {post !== null && <span className="date">{formatDate(post.takenAt)}</span>}
+            {dateLabel.length > 0 && <span className="date">{dateLabel}</span>}
           </div>
         </aside>
       </div>

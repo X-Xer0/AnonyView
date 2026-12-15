@@ -19,11 +19,15 @@ function base(props: IconProps): IconProps {
 
 function icon(children: ReactNode, extra?: (props: IconProps) => IconProps) {
   return function Icon(props: IconProps) {
-    return (
-      <svg {...base(props)} {...(extra ? extra(props) : {})}>
-        {children}
-      </svg>
-    );
+    // Caller props may size/colour the icon; icon-intrinsic extras (fill/stroke identity)
+    // win over caller fill/stroke, and geometry/accessibility attributes are always forced last.
+    const merged: IconProps = {
+      ...base(props),
+      ...(extra ? extra(props) : {}),
+      viewBox: "0 0 24 24",
+      "aria-hidden": true,
+    };
+    return <svg {...merged}>{children}</svg>;
   };
 }
 
@@ -101,8 +105,6 @@ export const TagIcon = icon(
     <circle cx="12" cy="12" r="3" />
   </>,
 );
-
-export const PlayIcon = icon(<path d="M7 4.8v14.4L19 12z" />, () => ({ fill: "currentColor", stroke: "none" }));
 
 export const CarouselIcon = icon(
   <>

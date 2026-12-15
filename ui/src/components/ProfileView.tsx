@@ -3,6 +3,8 @@ import type { MediaSummary, ProfileDTO, TabName } from "../../../shared/types";
 import { api, ApiError, LOGIN_DISABLED, mediaUrl } from "../api";
 import { formatCount } from "../format";
 import { CarouselIcon, CommentIcon, ExpandIcon, GridIcon, HeartIcon, LockIcon, ReelsIcon, TagIcon, VerifiedIcon, XIcon } from "./Icons";
+import { MediaImage } from "./MediaImage";
+import { useDialog } from "./useDialog";
 
 export type StoryTarget =
   | { type: "story"; username: string; avatar: string }
@@ -10,11 +12,13 @@ export type StoryTarget =
 
 interface Props {
   username: string;
-  initialTab: TabName;
+  tab: TabName;
+  onTabChange: (tab: TabName) => void;
   notify: (message: string) => void;
   onOpenPost: (code: string, kind: "post" | "reel", avatar: string) => void;
   onOpenReels: (items: MediaSummary[], profile: ProfileDTO, startCode: string) => void;
   onStory: (target: StoryTarget) => void;
+  suspended?: boolean;
 }
 
 const TABS: Array<{ name: TabName; label: string }> = [
@@ -29,9 +33,8 @@ function TabIcon({ tab }: { tab: TabName }) {
   return <TagIcon width={12} height={12} />;
 }
 
-export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenReels, onStory }: Props) {
+export function ProfileView({ username, tab, onTabChange, notify, onOpenPost, onOpenReels, onStory, suspended = false }: Props) {
   const [profile, setProfile] = useState<ProfileDTO | null>(null);
-  const [tab, setTab] = useState<TabName>(initialTab);
   const [items, setItems] = useState<MediaSummary[]>([]);
   const [endCursor, setEndCursor] = useState<string | null>(null);
   const [hasNext, setHasNext] = useState(false);
@@ -40,19 +43,32 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
   const [stale, setStale] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreFailed, setLoadMoreFailed] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const [sentinelEl, setSentinelEl] = useState<HTMLDivElement | null>(null);
   const reqSeq = useRef(0);
+  const controllerRef = useRef<AbortController | null>(null);
+  const picRef = useRef<HTMLDivElement | null>(null);
   const [showPic, setShowPic] = useState(false);
-  const skeletonTiles = Array.from({ length: 12 }, (_, i) => <div key={i} className="skeleton-tile" />);
+  useDialog(picRef, () => setShowPic(false), showPic);
+  useEffect(() => {
+    if (showPic) document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = "";
+    };
+  }, [showPic]);
 
   const loadTab = useCallback(
     async (nextTab: TabName) => {
       const seq = ++reqSeq.current;
+      controllerRef.current?.abort();
+      const controller = new AbortController();
+      controllerRef.current = controller;
       setLoading(true);
       setError(null);
+      setLoadMoreFailed(false);
       try {
-        const res = await api.profile(username, nextTab, null);
+        const res = await api.profile(username, nextTab, null, controller.signal);
         if (seq !== reqSeq.current) return;
         setProfile(res.profile);
         setItems(res.page.items);
@@ -63,8 +79,10 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
         setStale(res.stale);
       } catch (err) {
         if (seq !== reqSeq.current) return;
+        if (err instanceof ApiError && err.code === "aborted") return;
         setError(err instanceof ApiError ? err.message : "Could not load this profile.");
-        setProfile(null);
+        // Keep any already-loaded profile/header intact; only a first-load failure blanks the view.
+        setProfile((prev) => prev);
       } finally {
         if (seq === reqSeq.current) setLoading(false);
       }
@@ -73,39 +91,56 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
   );
 
   useEffect(() => {
-    setTab(initialTab);
-    void loadTab(initialTab);
-  }, [username, initialTab, loadTab]);
+    void loadTab(tab);
+    return () => {
+      reqSeq.current += 1;
+      controllerRef.current?.abort();
+    };
+  }, [username, tab, loadTab]);
 
   const loadMore = useCallback(async () => {
-    if (endCursor === null || !hasNext || loadingMore || loading) return;
+    if (suspended || endCursor === null || !hasNext || loadingMore || loading) return;
+    const seq = reqSeq.current;
+    const cursorAtCall = endCursor;
     setLoadingMore(true);
+    setLoadMoreFailed(false);
     try {
       const res = await api.profile(username, tab, endCursor);
-      setItems((prev) => [...prev, ...res.page.items]);
+      if (seq !== reqSeq.current) return;
+      const fresh = res.page.items.filter((item) => !items.some((prev) => prev.code === item.code));
+      // A page of pure duplicates with an unchanged cursor would loop forever; stop paging.
+      if (fresh.length === 0 && res.page.items.length > 0 && res.page.endCursor === cursorAtCall) {
+        setHasNext(false);
+        return;
+      }
+      setItems((prev) => {
+        const seen = new Set(prev.map((p) => p.code));
+        return [...prev, ...res.page.items.filter((i) => !seen.has(i.code))];
+      });
       setEndCursor(res.page.endCursor);
       setHasNext(res.page.hasNextPage);
       setPartial(res.page.partial);
     } catch {
+      if (seq !== reqSeq.current) return;
+      // Keep hasNext so the user can retry; never dead-end pagination on a transient failure.
+      setLoadMoreFailed(true);
       setPartial(true);
-      setHasNext(false);
     } finally {
-      setLoadingMore(false);
+      if (seq === reqSeq.current) setLoadingMore(false);
     }
-  }, [endCursor, hasNext, loadingMore, loading, username, tab]);
+  }, [suspended, endCursor, hasNext, loadingMore, loading, username, tab, items]);
 
   useEffect(() => {
-    const el = sentinelRef.current;
-    if (el === null) return;
+    if (sentinelEl === null) return;
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) void loadMore();
       },
       { rootMargin: "600px" },
     );
-    observer.observe(el);
+    observer.observe(sentinelEl);
     return () => observer.disconnect();
-  }, [loadMore]);
+  }, [sentinelEl, loadMore]);
 
   if (loading && profile === null) {
     return (
@@ -119,18 +154,20 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
           </div>
         </div>
         <div className="grid" style={{ marginTop: 30 }}>
-          {skeletonTiles}
+          {Array.from({ length: 12 }, (_, i) => (
+            <div key={i} className="skeleton-tile" />
+          ))}
         </div>
       </div>
     );
   }
 
-  if (error !== null || profile === null) {
+  if (error !== null && profile === null) {
     return (
       <div className="state-box" role="alert">
         <LockIcon width={40} height={40} />
         <h2>Profile unavailable</h2>
-        <p>{error ?? "This profile could not be loaded."}</p>
+        <p>{error}</p>
         <button
           type="button"
           className="btn-secondary"
@@ -146,28 +183,59 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
     );
   }
 
+  if (profile === null) {
+    return (
+      <div className="state-box" role="alert">
+        <h2>Profile unavailable</h2>
+        <p>This profile could not be loaded.</p>
+      </div>
+    );
+  }
+
   const disabledAction = (): void => notify(LOGIN_DISABLED);
+  const hasStoryAccess = profile.hasStory && !profile.isPrivate;
 
   return (
     <div>
       <section className="profile-head">
-        <button
-          type="button"
-          className={`avatar-ring${profile.hasStory && !profile.isPrivate ? " has-story" : " no-story"}`}
-          onClick={() => setShowPic(true)}
-          aria-label={`View ${profile.username} profile picture enlarged`}
-          title="View profile picture"
-        >
-          <img src={mediaUrl(profile.profilePicUrl)} alt={`${profile.username} profile`} />
-          <span className="avatar-expand" aria-hidden="true">
+        <div className="avatar-wrap">
+          <button
+            type="button"
+            className={`avatar-ring${hasStoryAccess ? " has-story" : " no-story"}`}
+            onClick={() => {
+              if (hasStoryAccess) {
+                onStory({ type: "story", username: profile.username, avatar: profile.profilePicUrl });
+              } else {
+                setShowPic(true);
+              }
+            }}
+            aria-label={
+              hasStoryAccess ? `View ${profile.username} story` : `View ${profile.username} profile picture enlarged`
+            }
+            title={hasStoryAccess ? "View story" : "View profile picture"}
+          >
+            <MediaImage src={mediaUrl(profile.profilePicUrl)} alt={`${profile.username} profile`} />
+          </button>
+          <button
+            type="button"
+            className="avatar-expand avatar-zoom"
+            onClick={() => setShowPic(true)}
+            aria-label={`View ${profile.username} profile picture enlarged`}
+            title="View profile picture enlarged"
+          >
             <ExpandIcon width={15} height={15} />
-          </span>
-        </button>
+          </button>
+        </div>
         <div className="profile-meta">
           <div className="profile-title-row">
             <h1 className="profile-username">
               {profile.username}
-              {profile.isVerified && <VerifiedIcon width={16} height={16} />}
+              {profile.isVerified && (
+                <>
+                  <VerifiedIcon width={16} height={16} />
+                  <span className="sr-only">(verified)</span>
+                </>
+              )}
             </h1>
             <div className="profile-actions">
               <button type="button" className="btn-primary" style={{ height: 32 }} onClick={disabledAction}>
@@ -194,7 +262,11 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
             ))}
           </ul>
           <div className="bio-wrap">
-            {profile.fullName.length > 0 && <p className="bio"><span className="name">{profile.fullName}</span></p>}
+            {profile.fullName.length > 0 && (
+              <p className="bio">
+                <span className="name">{profile.fullName}</span>
+              </p>
+            )}
             {profile.biography.length > 0 && <p className="bio">{profile.biography}</p>}
           </div>
         </div>
@@ -217,26 +289,34 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
                   key={h.id}
                   type="button"
                   className="highlight-item"
-                  onClick={() => onStory({ type: "highlight", id: h.id, title: h.title, cover: h.coverUrl, username: profile.username, avatar: profile.profilePicUrl })}
+                  onClick={() =>
+                    onStory({
+                      type: "highlight",
+                      id: h.id,
+                      title: h.title,
+                      cover: h.coverUrl,
+                      username: profile.username,
+                      avatar: profile.profilePicUrl,
+                    })
+                  }
                 >
-                  <img src={mediaUrl(h.coverUrl)} alt="" />
+                  <MediaImage src={mediaUrl(h.coverUrl)} alt={h.title} />
                   <span>{h.title}</span>
                 </button>
               ))}
             </section>
           )}
 
-          <nav className="tabs" aria-label="Profile tabs">
+          <nav className="tabs" aria-label="Profile tabs" role="tablist">
             {TABS.map((t) => (
               <button
                 key={t.name}
                 type="button"
+                role="tab"
+                aria-selected={tab === t.name}
                 className={`tab${tab === t.name ? " active" : ""}`}
                 onClick={() => {
-                  if (tab !== t.name) {
-                    setTab(t.name);
-                    void loadTab(t.name);
-                  }
+                  if (tab !== t.name) onTabChange(t.name);
                 }}
               >
                 <TabIcon tab={t.name} />
@@ -247,7 +327,25 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
 
           {loading ? (
             <div className="grid" style={{ marginTop: 4 }} aria-busy="true">
-              {skeletonTiles}
+              {Array.from({ length: 12 }, (_, i) => (
+                <div key={i} className="skeleton-tile" />
+              ))}
+            </div>
+          ) : error !== null ? (
+            <div className="state-box" role="alert">
+              <h2>Could not load {tab}</h2>
+              <p>{error}</p>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  setError(null);
+                  setLoading(true);
+                  void loadTab(tab);
+                }}
+              >
+                Try again
+              </button>
             </div>
           ) : items.length === 0 ? (
             <div className="state-box">
@@ -261,43 +359,51 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
               </p>
             </div>
           ) : (
-            <>
-              <div className="grid">
-                {items.map((item) => (
-                  <button
-                    key={item.code}
-                    type="button"
-                    className="tile"
-                    onClick={() => {
-                      if (item.kind === "reel") {
-                        onOpenReels(tab === "reels" ? items : items.filter((i) => i.kind === "reel" || i.kind === "video"), profile, item.code);
-                      } else {
-                        onOpenPost(item.code, "post", profile.profilePicUrl);
-                      }
-                    }}
-                    aria-label={`Open ${item.kind} ${item.code}`}
-                  >
-                    <img src={mediaUrl(item.thumbnailUrl)} alt="" loading="lazy" />
-                    {(item.kind === "reel" || item.kind === "video" || item.kind === "carousel") && (
-                      <span className="tile-badge">
-                        {item.kind === "carousel" ? <CarouselIcon width={20} height={20} /> : <ReelsIcon width={20} height={20} />}
-                      </span>
-                    )}
-                    <span className="tile-hover">
-                      <span className="stat">
-                        <HeartIcon width={20} height={20} fill="#fff" stroke="#fff" /> {formatCount(item.likeCount)}
-                      </span>
-                      <span className="stat">
-                        <CommentIcon width={20} height={20} fill="#fff" stroke="#fff" /> {formatCount(item.commentCount)}
-                      </span>
+            <div className="grid">
+              {items.map((item) => (
+                <button
+                  key={item.code}
+                  type="button"
+                  className="tile"
+                  onClick={() => {
+                    if (item.kind === "reel") {
+                      onOpenReels(tab === "reels" ? items : items.filter((i) => i.kind === "reel" || i.kind === "video"), profile, item.code);
+                    } else {
+                      onOpenPost(item.code, "post", profile.profilePicUrl);
+                    }
+                  }}
+                  aria-label={`Open ${item.kind} ${item.code}`}
+                >
+                  <MediaImage src={mediaUrl(item.thumbnailUrl)} alt="" loading="lazy" />
+                  {(item.kind === "reel" || item.kind === "video" || item.kind === "carousel") && (
+                    <span className="tile-badge">
+                      {item.kind === "carousel" ? <CarouselIcon width={20} height={20} /> : <ReelsIcon width={20} height={20} />}
                     </span>
-                  </button>
-                ))}
-              </div>
-              <div ref={sentinelRef} />
-              {loadingMore && <p className="grid-note">Loading more…</p>}
-              {partial && !loadingMore && <p className="grid-note">More {tab} are unavailable for logged-out viewing right now. Showing what Instagram returned.</p>}
-            </>
+                  )}
+                  <span className="tile-hover">
+                    <span className="stat">
+                      <HeartIcon width={20} height={20} fill="#fff" stroke="#fff" /> {formatCount(item.likeCount)}
+                    </span>
+                    <span className="stat">
+                      <CommentIcon width={20} height={20} fill="#fff" stroke="#fff" /> {formatCount(item.commentCount)}
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+          {hasNext && <div ref={setSentinelEl} />}
+          {loadingMore && <p className="grid-note">Loading more…</p>}
+          {loadMoreFailed && !loadingMore && (
+            <p className="grid-note">
+              Could not load more right now.{" "}
+              <button type="button" className="btn-secondary" onClick={() => void loadMore()}>
+                Try again
+              </button>
+            </p>
+          )}
+          {partial && !loadingMore && !loadMoreFailed && !loading && items.length > 0 && (
+            <p className="grid-note">More {tab} are unavailable for logged-out viewing right now. Showing what Instagram returned.</p>
           )}
         </>
       )}
@@ -310,21 +416,17 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
           role="dialog"
           aria-modal="true"
           aria-label={`${profile.username} profile picture`}
+          ref={picRef}
           onClick={() => setShowPic(false)}
         >
-          <button
-            type="button"
-            className="overlay-close"
-            onClick={() => setShowPic(false)}
-            aria-label="Close profile picture"
-          >
+          <button type="button" className="overlay-close" onClick={() => setShowPic(false)} aria-label="Close profile picture">
             <XIcon />
           </button>
           <figure className="pic-viewer" onClick={(e) => e.stopPropagation()}>
-            <img src={mediaUrl(profile.profilePicUrl)} alt={`${profile.username} profile picture enlarged`} />
+            <MediaImage src={mediaUrl(profile.profilePicUrl)} alt={`${profile.username} profile picture enlarged`} />
             <figcaption>
               <span>@{profile.username}</span>
-              {profile.hasStory && !profile.isPrivate && (
+              {hasStoryAccess && (
                 <button
                   type="button"
                   className="btn-primary"
