@@ -63,4 +63,29 @@ describe("parseInput rejections", () => {
       expect(() => parseInput(input)).toThrowError(needle);
     });
   }
+
+  it("rejects malformed percent-encoding as InputError, never raw URIError", () => {
+    expect(() => parseInput("https://www.instagram.com/%E0%A4%A/")).toThrowError(InputError);
+    expect(() => parseInput("https://www.instagram.com/stories/%E0%A4%A/123/")).toThrowError(InputError);
+  });
+
+  it("rejects over-long usernames and codes at the boundary", () => {
+    expect(parseInput("a".repeat(30))).toEqual({ kind: "profile", username: "a".repeat(30) });
+    expect(() => parseInput("a".repeat(31))).toThrowError(InputError);
+    expect(() => parseInput(`https://www.instagram.com/p/${"a".repeat(65)}/`)).toThrowError(InputError);
+  });
+});
+
+describe("parseInput additional URL forms", () => {
+  it("maps /reels/<code> and /tv/<code> to reels, decoding the code segment", () => {
+    expect(parseInput("https://www.instagram.com/reels/AbC-1_2/")).toEqual({ kind: "reel", code: "AbC-1_2" });
+    expect(parseInput("https://www.instagram.com/tv/AbC123/")).toEqual({ kind: "reel", code: "AbC123" });
+    expect(parseInput("https://www.instagram.com/p/AbC%2D123/")).toEqual({ kind: "post", code: "AbC-123" });
+  });
+
+  it("rejects reserved names reached via URL and look-alike hosts", () => {
+    expect(() => parseInput("https://www.instagram.com/explore/")).toThrowError(InputError);
+    expect(() => parseInput("https://instagram.com.evil.com/nasa/")).toThrowError(InputError);
+    expect(() => parseInput("https://evilinstagram.com/nasa/")).toThrowError(InputError);
+  });
 });

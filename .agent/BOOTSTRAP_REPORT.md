@@ -1,5 +1,8 @@
 # Bootstrap report — AnonyView — 2026-12-09 — status: partial
 
+> Historical record. Counts and live-behaviour claims below are superseded by
+> the 2026-12-16 audit pass; see `docs/audit-fixes.md` for current state.
+
 ## Stack
 
 TypeScript strict end to end. Hono server (`server/`), Vite + React UI (`ui/`), npm + Make one-command loop. Local only, single user, no Instagram credentials stored.

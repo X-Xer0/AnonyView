@@ -1,13 +1,14 @@
 export TZ := UTC
 export LC_ALL := C.UTF-8
-NPM := npm_config_cache=/tmp/anony-npm-cache npm
+# Repo-local npm cache (not shared /tmp): predictable shared tmp dirs are a local tampering surface.
+NPM := npm_config_cache=$(CURDIR)/.npm-cache npm
 PORT ?= 8787
+export PORT
 
-.PHONY: setup dev dev-api dev-ui build start verify verify-full fix drive artifacts clean
+.PHONY: setup dev dev-api dev-ui build start verify verify-full fix drive artifacts clean audit
 
 setup:
-	$(NPM) install
-	node node_modules/esbuild/install.js
+	$(NPM) ci
 
 dev:
 	$(MAKE) -j2 dev-api dev-ui
@@ -37,8 +38,8 @@ verify-full:
 	@echo "VERIFY-FULL PASS"
 
 fix:
-	node node_modules/esbuild/install.js
-	@echo "FIX: esbuild binary repaired (only safe autofix in this repo)"
+	$(NPM) ci
+	@echo "FIX: dependencies reinstalled cleanly from lockfile (only safe autofix in this repo)"
 
 drive:
 	node scripts/agent/drive.mjs $(ARGS)
@@ -46,6 +47,9 @@ drive:
 artifacts:
 	@ls -1 .agent/artifacts 2>/dev/null || echo "no artifacts yet"
 
+audit:
+	npm audit --audit-level=high
+
 clean:
-	rm -rf dist-ui dist-server .cache
+	rm -rf dist-ui dist-server .cache .npm-cache
 	@echo "CLEAN done (source untouched)"

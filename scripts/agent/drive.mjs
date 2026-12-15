@@ -12,7 +12,11 @@ process.env["no_proxy"] = "127.0.0.1,localhost";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const STATE = path.join(ROOT, ".agent", "driver.json");
-const PORT = Number(process.env["DRIVE_PORT"] ?? "8799");
+function validPort(raw, fallback) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : fallback;
+}
+const PORT = validPort(process.env["DRIVE_PORT"] ?? "8799", 8799);
 const BASE = `http://127.0.0.1:${PORT}`;
 const LIVE_BASE = process.env["ANONYVIEW_BASE"] ?? "http://127.0.0.1:8787";
 
@@ -37,15 +41,20 @@ async function writeState(state) {
   await writeFile(STATE, JSON.stringify(state), "utf8");
 }
 
+async function healthJson(base) {
+  try {
+    const res = await fetch(`${base}/api/health`);
+    if (!res.ok) return null;
+    return await res.json().catch(() => null);
+  } catch {
+    return null;
+  }
+}
+
 async function waitHealth(base, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`${base}/api/health`);
-      if (res.ok) return true;
-    } catch {
-      // Server not up yet.
-    }
+    if ((await healthJson(base)) !== null) return true;
     await new Promise((r) => setTimeout(r, 250));
   }
   return false;
@@ -53,9 +62,13 @@ async function waitHealth(base, timeoutMs) {
 
 async function cmdUp() {
   const existing = await readState();
-  if (existing !== null && (await waitHealth(`http://127.0.0.1:${existing.port}`, 1000))) {
-    out({ up: true, reused: true, pid: existing.pid, port: existing.port });
-    return 0;
+  if (existing !== null && Number.isInteger(existing.port) && existing.port >= 1 && existing.port <= 65535) {
+    const health = await healthJson(`http://127.0.0.1:${existing.port}`);
+    // Only reuse a server that proves it is our fixture server, never any healthy listener.
+    if (health !== null && health.fixture === true) {
+      out({ up: true, reused: true, pid: existing.pid, port: existing.port });
+      return 0;
+    }
   }
   const entry = path.join(ROOT, "dist-server", "server", "index.js");
   const child = spawn(process.execPath, [entry], {
@@ -65,22 +78,46 @@ async function cmdUp() {
     env: { ...process.env, ANONYVIEW_FIXTURE: "1", PORT: String(PORT) },
   });
   child.unref();
-  await writeState({ pid: child.pid, port: PORT });
   if (!(await waitHealth(BASE, 20000))) {
-    log("FAIL drive up · fixture server did not answer · check .cache and run: make drive ARGS=down");
+    log("FAIL drive up · fixture server did not answer · build first (make build), then retry");
     return 1;
   }
+  // State is recorded only after the child proves healthy, so it never points at a dead pid.
+  await writeState({ pid: child.pid, port: PORT });
   out({ up: true, pid: child.pid, port: PORT });
   return 0;
+}
+
+async function pidLooksLikeOurServer(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  try {
+    const cmdline = await readFile(`/proc/${pid}/cmdline`, "utf8");
+    if (cmdline.length === 0) return false;
+    return cmdline.includes("dist-server") && cmdline.includes("server/index.js");
+  } catch {
+    // No /proc (non-Linux): fall back to requiring the recorded port to answer as our fixture server.
+    return null;
+  }
 }
 
 async function cmdDown() {
   const state = await readState();
   if (state !== null && typeof state.pid === "number") {
-    try {
-      process.kill(state.pid, "SIGTERM");
-    } catch {
-      // Already gone.
+    let looksOurs = await pidLooksLikeOurServer(state.pid);
+    if (looksOurs === null) {
+      const port = validPort(String(state.port ?? ""), -1);
+      const health = port > 0 ? await healthJson(`http://127.0.0.1:${port}`) : null;
+      looksOurs = health !== null && health.fixture === true;
+    }
+    if (looksOurs === true) {
+      try {
+        process.kill(state.pid, "SIGTERM");
+      } catch {
+        // Already gone.
+      }
+    } else {
+      // PID reuse or a tampered state file: never signal an unrelated process.
+      log(`drive down · refusing to kill pid ${state.pid}: it does not look like the AnonyView server`);
     }
   }
   await rm(STATE, { force: true });
@@ -156,8 +193,12 @@ async function browserExecutable() {
   return "";
 }
 
-async function cmdShot(name, routePath) {
-  const dir = path.join(ROOT, ".agent", "artifacts", "latest", "screenshots");
+async function cmdShot(name, routePath, dirOverride) {
+  if (!/^[A-Za-z0-9_-]+$/.test(name)) {
+    log(`drive shot ${name} -> FAILED (invalid screenshot name)`);
+    return { ok: false, file: "" };
+  }
+  const dir = dirOverride ?? path.join(ROOT, ".agent", "artifacts", "latest", "screenshots");
   await mkdir(dir, { recursive: true });
   const executablePath = await browserExecutable();
   let chromium;
@@ -211,19 +252,24 @@ async function cmdSmoke() {
     timings.postMs = post.ms;
     record("drive expect story.available=false");
     const storyPass = await evalExpect(BASE, "story.available=false");
+    const shotsDir = path.join(dir, "screenshots");
     record("drive shot profile /u/fixtureuser");
-    const shot = await cmdShot("profile", "/u/fixtureuser");
+    const shot = await cmdShot("profile", "/u/fixtureuser", shotsDir);
     record("drive shot home /");
-    await cmdShot("home", "/");
+    const homeShot = await cmdShot("home", "/", shotsDir);
+    record("drive shot post /p/FIXTUREPOST1");
+    const postShot = await cmdShot("post", "/p/FIXTUREPOST1", shotsDir);
+    const shots = { profile: shot.ok, home: homeShot.ok, post: postShot.ok };
     const pass = profile.ok && post.ok && storyPass;
-    const shotNote = shot.ok ? "screenshots captured" : "screenshots unavailable (no browser); API flows still verified";
+    const shotNote = Object.values(shots).every(Boolean)
+      ? "screenshots captured"
+      : `screenshots partial/unavailable (profile=${shots.profile} home=${shots.home} post=${shots.post}); API flows still verified`;
     await writeArtifacts(dir, commands, timings, `${pass ? "PASS" : "FAIL"} · ${shotNote}`);
-    // Copy screenshots into the run bundle, then point latest at this run.
     const latest = path.join(ROOT, ".agent", "artifacts", "latest");
-    await cp(path.join(latest, "screenshots"), path.join(dir, "screenshots"), { recursive: true }).catch(() => undefined);
     await mkdir(latest, { recursive: true });
+    await cp(shotsDir, path.join(latest, "screenshots"), { recursive: true }).catch(() => undefined);
     await writeFile(path.join(latest, "summary.md"), `latest run: ${runId}\n`, "utf8").catch(() => undefined);
-    out({ smoke: pass, runId, artifacts: `.agent/artifacts/${runId}` });
+    out({ smoke: pass, shots, runId, artifacts: `.agent/artifacts/${runId}` });
     return pass ? 0 : 1;
   } finally {
     await cmdDown();
@@ -275,7 +321,7 @@ async function main() {
         process.exitCode = 2;
         break;
       }
-      await cmdShot(arg, arg2 ?? "/");
+      process.exitCode = (await cmdShot(arg, arg2 ?? "/")).ok ? 0 : 1;
       break;
     case "smoke":
       process.exitCode = await cmdSmoke();

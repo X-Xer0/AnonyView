@@ -123,7 +123,15 @@ function respondUpstream(c: HonoContext, err: UpstreamError): Response {
 // cross-site browser requests to /api are refused, and API JSON is never stored by browsers.
 app.use("/api/*", async (c, next) => {
   const hostHeader = c.req.header("host") ?? "";
-  const hostname = hostHeader.split(":")[0]?.replace(/^\[|\]$/g, "").toLowerCase() ?? "";
+  let hostname = hostHeader.split(":")[0]?.replace(/^\[|\]$/g, "").toLowerCase() ?? "";
+  if (hostname.length === 0) {
+    // Some clients (and fetch Request objects) carry the target in the URL rather than a Host header.
+    try {
+      hostname = new URL(c.req.url).hostname.toLowerCase();
+    } catch {
+      hostname = "";
+    }
+  }
   if (hostname !== "127.0.0.1" && hostname !== "localhost" && hostname !== "::1") {
     return c.json(errBody("forbidden", "This local server only answers loopback hosts."), 403);
   }

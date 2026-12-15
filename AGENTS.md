@@ -16,7 +16,7 @@ Local single-user viewer for public Instagram profiles. No Instagram login is st
 1. Domain code stays pure (no I/O, no framework) — enforced by `scripts/check-boundaries.mjs` rule `boundary/domain-isolation`.
 2. Server and UI share `shared/` types only — enforced by `scripts/check-boundaries.mjs` rule `boundary/renderer-isolation`.
 3. All Instagram network access goes through `infra/` paced by the scheduler — enforced by rule `no-raw-fetch`.
-4. No timers outside `infra/scheduler.ts` — enforced by rule `no-timers`.
+4. No pacing timers outside `infra/scheduler.ts`; request timeouts belong to infra clients (`ui/src/api.ts` excepted) — enforced by rule `no-timers`.
 5. No suppressions and no explicit `any` — enforced by rules `no-suppressions` and `no-any`.
 6. Input is parsed once into typed values at the boundary — enforced by `domain/username.ts` plus its tests.
 7. `verify` runs offline; live Instagram checks use the driver `live` verb only — enforced by test fixtures under `tests/fixtures/`.

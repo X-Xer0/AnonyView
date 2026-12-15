@@ -26,10 +26,35 @@
   artifacts: [post.png, summary.md]
 
 - id: story-unavailable-logged-out
-  name: Story requests degrade honestly without login
+  name: Story requests degrade honestly without login (fixture mode)
   entry: /api/story/fixtureuser
   driver: drive expect story.available=false
   asserts:
     - story.available == false
-    - reason states login is required
+  artifacts: [summary.md]
+
+- id: highlight-items-fixture
+  name: Highlight items load in fixture mode
+  entry: /api/highlight/17900000000000001
+  driver: drive do profile fixtureuser
+  asserts:
+    - highlight endpoint returns available=true with fixture items (server tests)
+  artifacts: [summary.md]
+
+- id: media-proxy-fixture
+  name: Media proxy serves placeholders instead of dead CDN links in fixture mode
+  entry: /api/media?u=https://scontent.cdninstagram.com/fixture-1.jpg
+  driver: drive shot profile /u/fixtureuser
+  asserts:
+    - media response is image/svg+xml with a sandbox CSP (server tests)
+    - screenshots contain no broken-image glyphs
+  artifacts: [profile.png, summary.md]
+
+- id: private-profile-state
+  name: Private profiles show the locked state and expose no media or highlights
+  entry: /u/<private-user>
+  driver: (live only)
+  asserts:
+    - profile.isPrivate == true
+    - profile.highlights is empty and page.items is empty (server strips highlights)
   artifacts: [summary.md]

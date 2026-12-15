@@ -9,6 +9,7 @@ import {
   toMediaDetail,
   toPage,
   toProfile,
+  type Obj,
 } from "./normalize.js";
 
 function scriptJson(payload: unknown): string {
@@ -257,6 +258,67 @@ describe("iphoneStoryItems", () => {
     expect(iphoneStoryItems({}, "highlight:1")).toEqual([]);
     expect(iphoneStoryItems(null, "highlight:1")).toEqual([]);
     expect(iphoneStoryItems({ reels: {} }, "42")).toEqual([]);
+  });
+});
+
+describe("audit hardening", () => {
+  it("mergeUserBlocks ignores blocks for a different username", () => {
+    const victim = { xig_user_by_username: { id: "1", pk: "1", username: "victim", follower_count: 5 } };
+    const other = { xig_user_by_username: { id: "2", pk: "2", username: "other", is_private: true } };
+    const merged = mergeUserBlocks([victim, other], "victim");
+    expect(merged["username"]).toBe("victim");
+    expect(merged["id"]).toBe("1");
+    expect(merged["is_private"]).toBeUndefined();
+  });
+
+  it("toProfile falls back pageId to pk, parses numeric strings, treats 1 as private", () => {
+    const profile = toProfile({
+      pk: "123",
+      username: "someone",
+      follower_count: "4500",
+      is_private: 1,
+      profile_pic_url: "https://scontent.cdninstagram.com/sd.jpg",
+      profile_pic_url_hd: "https://scontent.cdninstagram.com/hd.jpg",
+    });
+    expect(profile.pageId).toBe("123");
+    expect(profile.followers).toBe(4500);
+    expect(profile.isPrivate).toBe(true);
+    expect(profile.profilePicUrl).toContain("hd.jpg");
+  });
+
+  it("toProfile keeps numeric highlight ids", () => {
+    const profile = toProfile({
+      username: "someone",
+      lox_highlights_connection: {
+        edges: [{ node: { id: 1790001, title: "T", cover_media_thumbnail_url: "https://scontent.cdninstagram.com/c.jpg" } }],
+      },
+    });
+    expect(profile.highlights).toEqual([{ id: "1790001", title: "T", coverUrl: "https://scontent.cdninstagram.com/c.jpg" }]);
+  });
+
+  it("toPage reports partial for malformed connections and reel permalinks use /reel/", () => {
+    expect(toPage({}).partial).toBe(true);
+    const page = toPage({ edges: [{ node: reelNode }], page_info: {} });
+    expect(page.items[0]?.permalink).toBe("https://www.instagram.com/reel/REEL1/");
+  });
+
+  it("findMediaObject prefers the exact code and searches deeper than 8 levels", () => {
+    let deep: Obj = reelNode;
+    for (let i = 0; i < 12; i++) deep = { layer: [deep] };
+    expect(findMediaObject([deep], "REEL1")?.["code"]).toBe("REEL1");
+    const datas: Obj[] = [{ wrong: { ...reelNode, code: "WRONG1" } }, { right: reelNode }];
+    expect(findMediaObject(datas, "REEL1")?.["code"]).toBe("REEL1");
+    expect(findMediaObject(datas, "MISSING99")).toBeNull();
+  });
+
+  it("normalises millisecond taken_at to seconds", () => {
+    const detail = toMediaDetail({ ...timelineNode, taken_at: 1760000000000 });
+    expect(detail.takenAt).toBe(1760000000);
+  });
+
+  it("extracts single-quoted application/json scripts", () => {
+    const html = `<script type='application/json'>${JSON.stringify(bbox(userBlock))}</script>`;
+    expect(extractPageData(html)).toHaveLength(1);
   });
 });
 
