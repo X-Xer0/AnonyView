@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { MediaDetailDTO, MediaSummary, ProfileDTO } from "../../../shared/types";
-import { api, mediaUrl } from "../api";
+import { api, LOGIN_DISABLED, mediaUrl } from "../api";
 import { formatCount } from "../format";
 import { CommentIcon, HeartIcon, ShareIcon, VolumeOffIcon, VolumeOnIcon, XIcon } from "./Icons";
 
@@ -60,7 +60,7 @@ function ReelPage({
     }
   }, [active, detail, muted]);
 
-  const disabled = (): void => notify("Anonymous viewer — login actions are disabled.");
+  const disabled = (): void => notify(LOGIN_DISABLED);
   const videoItem = detail?.items.find((i) => i.type === "video") ?? detail?.items[0];
 
   return (

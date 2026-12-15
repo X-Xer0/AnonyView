@@ -31,10 +31,11 @@ async function getJson<T>(url: string): Promise<T> {
   return body as T;
 }
 
+export const LOGIN_DISABLED = "Anonymous viewer — login actions are disabled.";
+
 /** Route Instagram CDN media through the local proxy. Signed links expire; the proxy streams and caches them. */
 export function mediaUrl(original: string): string {
-  if (original.length === 0) return "";
-  return `/api/media?u=${encodeURIComponent(original)}`;
+  return original.length === 0 ? "" : `/api/media?u=${encodeURIComponent(original)}`;
 }
 
 export const api = {

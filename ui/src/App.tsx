@@ -166,7 +166,13 @@ export function App() {
   );
 
   const profileUsername = route.name === "profile" ? route.username : lastUsername;
-  const postUsername = profileUsername ?? "";
+  const navItems = [
+    { label: "Home", Icon: HomeIcon, active: route.name === "home", onClick: () => navigate({ name: "home" }) },
+    { label: "Search", Icon: SearchIcon, active: false, onClick: focusSearch },
+    { label: "Reels", Icon: ReelsIcon, active: route.name === "profile" && route.tab === "reels", onClick: openReelsTab },
+    { label: "Recently viewed", Icon: HistoryIcon, active: false, onClick: () => navigate({ name: "home" }) },
+    { label: "Profile", Icon: UserIcon, active: false, onClick: openLastProfile },
+  ];
 
   return (
     <div className="shell">
@@ -176,21 +182,11 @@ export function App() {
         </button>
         <div className="rail-search">{searchForm("rail-search")}</div>
         <nav className="rail-nav" aria-label="Primary">
-          <button type="button" className={`rail-item${route.name === "home" ? " active" : ""}`} onClick={() => navigate({ name: "home" })}>
-            <HomeIcon /> Home
-          </button>
-          <button type="button" className="rail-item" onClick={focusSearch}>
-            <SearchIcon /> Search
-          </button>
-          <button type="button" className={`rail-item${route.name === "profile" && route.tab === "reels" ? " active" : ""}`} onClick={openReelsTab}>
-            <ReelsIcon /> Reels
-          </button>
-          <button type="button" className="rail-item" onClick={() => navigate({ name: "home" })}>
-            <HistoryIcon /> Recently viewed
-          </button>
-          <button type="button" className="rail-item" onClick={openLastProfile}>
-            <UserIcon /> Profile
-          </button>
+          {navItems.map(({ label, Icon, active, onClick }) => (
+            <button key={label} type="button" className={`rail-item${active ? " active" : ""}`} onClick={onClick}>
+              <Icon /> {label}
+            </button>
+          ))}
         </nav>
         <p className="rail-foot">
           Anonymous viewer for public profiles on this machine only. No Instagram login is stored.
@@ -247,28 +243,18 @@ export function App() {
       </main>
 
       <nav className="bottomnav" aria-label="Primary mobile">
-        <button type="button" className={route.name === "home" ? "active" : ""} onClick={() => navigate({ name: "home" })} aria-label="Home">
-          <HomeIcon />
-        </button>
-        <button type="button" onClick={focusSearch} aria-label="Search">
-          <SearchIcon />
-        </button>
-        <button type="button" className={route.name === "profile" && route.tab === "reels" ? "active" : ""} onClick={openReelsTab} aria-label="Reels">
-          <ReelsIcon />
-        </button>
-        <button type="button" onClick={() => navigate({ name: "home" })} aria-label="Recently viewed">
-          <HistoryIcon />
-        </button>
-        <button type="button" onClick={openLastProfile} aria-label="Profile">
-          <UserIcon />
-        </button>
+        {navItems.map(({ label, Icon, active, onClick }) => (
+          <button key={label} type="button" className={active ? "active" : ""} onClick={onClick} aria-label={label}>
+            <Icon />
+          </button>
+        ))}
       </nav>
 
       {route.name === "post" && (
         <PostModal
           code={route.code}
           kind={route.kind}
-          username={postUsername}
+          username={profileUsername ?? ""}
           avatar={lastAvatar}
           notify={notify}
           onClose={() => window.history.back()}

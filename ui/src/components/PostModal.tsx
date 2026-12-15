@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { MediaDetailDTO } from "../../../shared/types";
-import { api, ApiError, mediaUrl } from "../api";
+import { api, ApiError, LOGIN_DISABLED, mediaUrl } from "../api";
 import { formatCount, formatDate } from "../format";
 import { BookmarkIcon, ChevronLeft, ChevronRight, CommentIcon, HeartIcon, ShareIcon, XIcon } from "./Icons";
 
@@ -47,7 +47,7 @@ export function PostModal({ code, kind, username, avatar, notify, onClose }: Pro
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose, post]);
 
-  const disabled = (): void => notify("Anonymous viewer — login actions are disabled.");
+  const disabled = (): void => notify(LOGIN_DISABLED);
   const item = post?.items[index];
 
   return (
@@ -113,15 +113,15 @@ export function PostModal({ code, kind, username, avatar, notify, onClose }: Pro
           </div>
           <p className="post-note">Comments need login in the anonymous viewer.</p>
           <div className="post-actions">
-            <button type="button" className="icon-btn" onClick={disabled} aria-label="Like">
-              <HeartIcon />
-            </button>
-            <button type="button" className="icon-btn" onClick={disabled} aria-label="Comment">
-              <CommentIcon />
-            </button>
-            <button type="button" className="icon-btn" onClick={disabled} aria-label="Share">
-              <ShareIcon />
-            </button>
+            {([
+              ["Like", HeartIcon],
+              ["Comment", CommentIcon],
+              ["Share", ShareIcon],
+            ] as const).map(([label, Icon]) => (
+              <button key={label} type="button" className="icon-btn" onClick={disabled} aria-label={label}>
+                <Icon />
+              </button>
+            ))}
             <span className="spacer" />
             <button type="button" className="icon-btn" onClick={disabled} aria-label="Save">
               <BookmarkIcon />

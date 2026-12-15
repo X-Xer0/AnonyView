@@ -1,7 +1,4 @@
-const MEDIA_HOSTS: ReadonlyArray<(host: string) => boolean> = [
-  (h) => h === "cdninstagram.com" || h.endsWith(".cdninstagram.com"),
-  (h) => h === "fbcdn.net" || h.endsWith(".fbcdn.net"),
-];
+const MEDIA_DOMAINS = ["cdninstagram.com", "fbcdn.net"];
 
 export function isAllowedMediaUrl(raw: string): URL | null {
   let target: URL;
@@ -11,10 +8,8 @@ export function isAllowedMediaUrl(raw: string): URL | null {
     return null;
   }
   const host = target.hostname.toLowerCase();
-  if (target.protocol !== "https:" || !MEDIA_HOSTS.some((ok) => ok(host))) {
-    return null;
-  }
-  return target;
+  const allowed = MEDIA_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`));
+  return target.protocol === "https:" && allowed ? target : null;
 }
 
 export async function fetchMedia(target: URL, range: string | undefined): Promise<Response> {
@@ -22,7 +17,7 @@ export async function fetchMedia(target: URL, range: string | undefined): Promis
     "User-Agent":
       "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
     Referer: "https://www.instagram.com/",
+    ...(range !== undefined ? { Range: range } : {}),
   };
-  if (range !== undefined) headers["Range"] = range;
   return fetch(target, { headers, signal: AbortSignal.timeout(60000) });
 }

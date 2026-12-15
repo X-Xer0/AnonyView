@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export const TTL_MS = {
@@ -21,11 +21,7 @@ interface NegativeEntry {
 }
 
 export class FileCache {
-  private readonly dir: string;
-
-  constructor(dir: string) {
-    this.dir = dir;
-  }
+  constructor(private readonly dir: string) {}
 
   private keyFile(key: string): string {
     const hash = createHash("sha256").update(key).digest("hex").slice(0, 32);
@@ -61,14 +57,17 @@ export class FileCache {
     await this.set<NegativeEntry>(`neg:${key}`, { fetchedAt: Date.now(), message });
   }
 
-  async recentUsernames(limit: number): Promise<string[]> {
-    let files: string[];
+  private async listFiles(): Promise<string[]> {
     try {
-      files = await readdir(this.dir);
+      return await readdir(this.dir);
     } catch {
       return [];
     }
+  }
+
+  async recentUsernames(limit: number): Promise<string[]> {
     const found: Array<{ fetchedAt: number; username: string }> = [];
+    const files = await this.listFiles();
     for (const file of files) {
       if (!file.endsWith(".json")) continue;
       try {
@@ -88,14 +87,7 @@ export class FileCache {
   }
 
   async clear(): Promise<void> {
-    let files: string[];
-    try {
-      files = await readdir(this.dir);
-    } catch {
-      return;
-    }
-    const { rm } = await import("node:fs/promises");
-    for (const file of files) {
+    for (const file of await this.listFiles()) {
       await rm(path.join(this.dir, file), { force: true });
     }
   }

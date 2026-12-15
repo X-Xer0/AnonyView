@@ -7,26 +7,9 @@ export class InputError extends Error {
   }
 }
 
-const RESERVED: ReadonlySet<string> = new Set([
-  "explore",
-  "accounts",
-  "direct",
-  "reel",
-  "reels",
-  "p",
-  "tv",
-  "stories",
-  "about",
-  "legal",
-  "login",
-  "signup",
-  "help",
-  "meta",
-  "threads",
-  "developer",
-  "privacy",
-  "terms",
-]);
+const RESERVED: ReadonlySet<string> = new Set(
+  "explore accounts direct reel reels p tv stories about legal login signup help meta threads developer privacy terms".split(" "),
+);
 
 const USERNAME_RE = /^[a-zA-Z0-9._]{1,30}$/;
 const CODE_RE = /^[A-Za-z0-9_-]{1,64}$/;

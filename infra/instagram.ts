@@ -24,9 +24,31 @@ const TIMEOUT_MS = 35000;
 // They rotate over time; failures degrade to first-page/partial instead of crashing.
 const DOC_POSTS_LOGGED_OUT = "28904005159232689";
 const DOC_REELS_TAB = "7845543455542541";
-const HASH_TAGGED = "e31a871f7301132ceaab56507a66bbb7";
 
 const gate = new RateGate(700);
+
+function assertOk(res: Response, label: string): void {
+  if (res.status === 429) {
+    throw new UpstreamError("rate_limited", "Instagram rate-limited this address.", retryAfterMs(res));
+  }
+  if (!res.ok) throw new UpstreamError("bad_response", `${label} returned HTTP ${res.status}.`);
+}
+
+async function fetchOrBadResponse(url: string, init: RequestInit, label: string): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    throw new UpstreamError("bad_response", `${label} request failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function jsonObject(res: Response, label: string): Promise<Obj> {
+  const json = (await res.json()) as unknown;
+  if (typeof json !== "object" || json === null) {
+    throw new UpstreamError("bad_response", `${label} returned a non-object payload.`);
+  }
+  return json as Obj;
+}
 
 function retryAfterMs(res: Response): number | null {
   const raw = res.headers.get("retry-after");
@@ -39,9 +61,9 @@ function retryAfterMs(res: Response): number | null {
 
 async function fetchPageHtml(path: string): Promise<string> {
   return gate.run(`page:${path}`, async () => {
-    let res: Response;
-    try {
-      res = await fetch(`${HOST}/${path}`, {
+    const res = await fetchOrBadResponse(
+      `${HOST}/${path}`,
+      {
         headers: {
           "User-Agent": USER_AGENT,
           Accept: "text/html",
@@ -53,10 +75,9 @@ async function fetchPageHtml(path: string): Promise<string> {
         },
         redirect: "manual",
         signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
-    } catch (err) {
-      throw new UpstreamError("bad_response", `Instagram page request failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+      },
+      "Instagram page",
+    );
     if (res.status === 404) {
       throw new UpstreamError("not_found", "Instagram returned 404 for that page.");
     }
@@ -131,12 +152,7 @@ async function webTokens(): Promise<WebTokens> {
     headers: { "User-Agent": USER_AGENT, Accept: "text/html" },
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  if (res.status === 429) {
-    throw new UpstreamError("rate_limited", "Instagram rate-limited this address.", retryAfterMs(res));
-  }
-  if (!res.ok) {
-    throw new UpstreamError("bad_response", `Instagram home returned HTTP ${res.status}.`);
-  }
+  assertOk(res, "Instagram home");
   const html = await res.text();
   const setCookies = res.headers.getSetCookie();
   const cookie = setCookies.map((c) => c.split(";")[0]).filter(Boolean).join("; ");
@@ -163,9 +179,9 @@ async function graphqlWebApi(docId: string, variables: Obj, referer: string): Pr
     });
     if (tokens.lsd !== null) body.set("lsd", tokens.lsd);
     if (tokens.fbDtsg !== null) body.set("fb_dtsg", tokens.fbDtsg);
-    let res: Response;
-    try {
-      res = await fetch(`${HOST}/api/graphql`, {
+    const res = await fetchOrBadResponse(
+      `${HOST}/api/graphql`,
+      {
         method: "POST",
         body,
         headers: {
@@ -180,32 +196,24 @@ async function graphqlWebApi(docId: string, variables: Obj, referer: string): Pr
           "Sec-Fetch-Site": "same-origin",
         },
         signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
-    } catch (err) {
-      throw new UpstreamError("bad_response", `GraphQL request failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    if (res.status === 429) {
-      throw new UpstreamError("rate_limited", "Instagram rate-limited this address.", retryAfterMs(res));
-    }
-    if (!res.ok) {
-      throw new UpstreamError("bad_response", `GraphQL returned HTTP ${res.status}.`);
-    }
-    const json = (await res.json()) as unknown;
-    if (typeof json !== "object" || json === null) {
-      throw new UpstreamError("bad_response", "GraphQL returned a non-object payload.");
-    }
-    return json as Obj;
+      },
+      "GraphQL",
+    );
+    assertOk(res, "GraphQL");
+    return jsonObject(res, "GraphQL");
   });
 }
 
 function connectionAt(root: Obj, path: string[]): Obj | null {
-  let cur: unknown = root;
-  for (const key of path) {
-    if (typeof cur !== "object" || cur === null || Array.isArray(cur)) return null;
-    cur = (cur as Obj)[key];
-  }
-  if (typeof cur !== "object" || cur === null || Array.isArray(cur)) return null;
-  return cur as Obj;
+  const isRecord = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+  const cur = path.reduce<unknown>((o, k) => (isRecord(o) ? o[k] : null), root);
+  return isRecord(cur) ? cur : null;
+}
+
+async function gqlPage(docId: string, variables: Obj, referer: string, path: string[], missing: string): Promise<PageDTO> {
+  const conn = connectionAt(await graphqlWebApi(docId, variables, referer), path);
+  if (conn === null) throw new UpstreamError("bad_response", missing);
+  return toPage(conn);
 }
 
 export async function postsPage(pageId: string, username: string, after: string | null): Promise<PageDTO> {
@@ -213,31 +221,21 @@ export async function postsPage(pageId: string, username: string, after: string 
     id: pageId,
     first: 12,
     __relay_internal__pv__PolarisSEOIsCrawlerrelayprovider: false,
+    ...(after !== null ? { after } : {}),
   };
-  if (after !== null) variables["after"] = after;
-  const root = await graphqlWebApi(DOC_POSTS_LOGGED_OUT, variables, `${HOST}/${username}/`);
-  const conn = connectionAt(root, ["data", "node", "polaris_ordered_timeline_connection"]);
-  if (conn === null) throw new UpstreamError("bad_response", "Logged-out posts pagination returned no timeline connection.");
-  return toPage(conn);
+  return gqlPage(DOC_POSTS_LOGGED_OUT, variables, `${HOST}/${username}/`, ["data", "node", "polaris_ordered_timeline_connection"], "Logged-out posts pagination returned no timeline connection.");
 }
 
 export async function reelsPage(userId: string, username: string, after: string | null): Promise<PageDTO> {
   const variables: Obj = {
     data: { page_size: 12, include_feed_video: true, target_user_id: userId },
     first: 12,
+    ...(after !== null ? { after } : {}),
   };
-  if (after !== null) variables["after"] = after;
-  const root = await graphqlWebApi(DOC_REELS_TAB, variables, `${HOST}/${username}/reels/`);
-  const conn = connectionAt(root, ["data", "xdt_api__v1__clips__user__connection_v2"]);
-  if (conn === null) throw new UpstreamError("bad_response", "Reels tab query returned no connection.");
-  return toPage(conn);
+  return gqlPage(DOC_REELS_TAB, variables, `${HOST}/${username}/reels/`, ["data", "xdt_api__v1__clips__user__connection_v2"], "Reels tab query returned no connection.");
 }
 
-export async function taggedPage(userId: string, username: string, after: string | null): Promise<PageDTO> {
-  void userId;
-  void username;
-  void after;
-  void HASH_TAGGED;
+export async function taggedPage(_userId: string, _username: string, _after: string | null): Promise<PageDTO> {
   throw new UpstreamError("bad_response", "Tagged tab uses the legacy query hash, which logged-out sessions refuse.");
 }
 
@@ -279,26 +277,13 @@ function iphoneHeaders(): Record<string, string> {
 export async function getReelsMedia(reelId: string): Promise<Obj> {
   return gate.run(`reels-media:${reelId}`, async () => {
     const tokens = await webTokens();
-    let res: Response;
-    try {
-      res = await fetch(`${HOST}/api/v1/feed/reels_media/?reel_ids=${encodeURIComponent(reelId)}`, {
-        headers: { ...iphoneHeaders(), Cookie: tokens.cookie },
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
-    } catch (err) {
-      throw new UpstreamError("bad_response", `Reels media request failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    if (res.status === 429) {
-      throw new UpstreamError("rate_limited", "Instagram rate-limited this address.", retryAfterMs(res));
-    }
-    if (!res.ok) {
-      throw new UpstreamError("bad_response", `Reels media returned HTTP ${res.status}.`);
-    }
-    const json = (await res.json()) as unknown;
-    if (typeof json !== "object" || json === null) {
-      throw new UpstreamError("bad_response", "Reels media returned a non-object payload.");
-    }
-    return json as Obj;
+    const res = await fetchOrBadResponse(
+      `${HOST}/api/v1/feed/reels_media/?reel_ids=${encodeURIComponent(reelId)}`,
+      { headers: { ...iphoneHeaders(), Cookie: tokens.cookie }, signal: AbortSignal.timeout(TIMEOUT_MS) },
+      "Reels media",
+    );
+    assertOk(res, "Reels media");
+    return jsonObject(res, "Reels media");
   });
 }
 

@@ -16,14 +16,12 @@ import {
   taggedPage,
   UpstreamError,
   withRetryOnce,
-  type ProfileBundle,
 } from "../infra/instagram.js";
 import { fetchMedia, isAllowedMediaUrl } from "../infra/mediaProxy.js";
 import type {
   MediaDetailDTO,
   PageDTO,
   ProfileDTO,
-  ProfileResponseDTO,
   StoryItemDTO,
   StoryResultDTO,
   TabName,
@@ -69,22 +67,14 @@ async function loadFixture(): Promise<FixtureData> {
   return JSON.parse(raw) as FixtureData;
 }
 
-function profileResponse(
-  profile: ProfileDTO,
-  tab: TabName,
-  page: PageDTO,
-  source: ProfileResponseDTO["source"],
-  stale: boolean,
-): ProfileResponseDTO {
-  return { profile, tab, page, source, stale };
+const emptyPage = (): PageDTO => ({ items: [], endCursor: null, hasNextPage: false, partial: true });
+
+function upstreamStatus(code: UpstreamError["code"]): 404 | 429 | 403 | 502 {
+  return code === "not_found" ? 404 : code === "rate_limited" ? 429 : code === "login_required" ? 403 : 502;
 }
 
 async function cachedProfile(username: string): Promise<CacheEntry<ProfileCacheData> | null> {
   return cache.get<ProfileCacheData>(`profile:${username}`);
-}
-
-async function liveBundle(username: string): Promise<ProfileBundle> {
-  return withRetryOnce(() => getProfileBundle(username));
 }
 
 async function resolveProfileData(username: string): Promise<ProfileCacheData> {
@@ -93,13 +83,11 @@ async function resolveProfileData(username: string): Promise<ProfileCacheData> {
     return existing.data;
   }
   try {
-    const bundle = await liveBundle(username);
+    const bundle = await withRetryOnce(() => getProfileBundle(username));
     const profile = toProfile(bundle.user);
     const data: ProfileCacheData = {
       profile,
-      firstPage: profile.isPrivate
-        ? { items: [], endCursor: null, hasNextPage: false, partial: true }
-        : firstPostsPage(bundle),
+      firstPage: profile.isPrivate ? emptyPage() : firstPostsPage(bundle),
     };
     await cache.set(`profile:${username}`, data);
     return data;
@@ -117,43 +105,36 @@ async function pageForTab(
   tab: TabName,
   after: string | null,
 ): Promise<PageDTO> {
-  if (data.profile.isPrivate) {
-    return { items: [], endCursor: null, hasNextPage: false, partial: true };
-  }
-  if (tab === "posts" && after === null) {
-    return data.firstPage;
-  }
+  if (data.profile.isPrivate) return emptyPage();
+  if (tab === "posts" && after === null) return data.firstPage;
   const pageKey = `page:${username}:${tab}:${after ?? "first"}`;
   const cached = await cache.get<PageDTO>(pageKey);
-  if (cached !== null && isFresh(cached.fetchedAt, TTL_MS.page)) {
-    return cached.data;
-  }
+  if (cached !== null && isFresh(cached.fetchedAt, TTL_MS.page)) return cached.data;
   try {
     let page: PageDTO;
-    if (tab === "posts") {
-      try {
+    try {
+      if (tab === "posts") {
         page = await withRetryOnce(() => postsPage(data.profile.pageId, username, after));
-      } catch {
-        page = { items: [], endCursor: null, hasNextPage: false, partial: true };
-      }
-    } else if (tab === "reels") {
-      try {
+      } else if (tab === "reels") {
         page = await withRetryOnce(() => reelsPage(data.profile.userId, username, after));
         if (page.items.length === 0 && after === null) {
           throw new UpstreamError("bad_response", "Reels tab returned no items.");
         }
-      } catch {
-        const items = data.firstPage.items
-          .filter((i) => i.kind === "reel" || i.kind === "video")
-          .map((i) => ({ ...i, kind: "reel" as const }));
-        page = { items, endCursor: null, hasNextPage: false, partial: true };
-      }
-    } else {
-      try {
+      } else {
         page = await taggedPage(data.profile.userId, username, after);
-      } catch {
-        page = { items: [], endCursor: null, hasNextPage: false, partial: true };
       }
+    } catch {
+      page =
+        tab === "reels"
+          ? {
+              items: data.firstPage.items
+                .filter((i) => i.kind === "reel" || i.kind === "video")
+                .map((i) => ({ ...i, kind: "reel" as const })),
+              endCursor: null,
+              hasNextPage: false,
+              partial: true,
+            }
+          : emptyPage();
     }
     await cache.set(pageKey, page);
     return page;
@@ -186,8 +167,8 @@ app.get("/api/profile/:username", async (c) => {
   }
   if (FIXTURE_MODE) {
     const fixture = await loadFixture();
-    const page = tab === "reels" ? fixture.reels : tab === "tagged" ? { items: [], endCursor: null, hasNextPage: false, partial: true } : fixture.posts;
-    return c.json(profileResponse(fixture.profile, tab, page, "fixture", false));
+    const page = tab === "reels" ? fixture.reels : tab === "tagged" ? emptyPage() : fixture.posts;
+    return c.json({ profile: fixture.profile, tab, page, source: "fixture", stale: false });
   }
   const negative = await cache.getNegative(username);
   if (negative !== null && after === null && tab === "posts") {
@@ -198,20 +179,11 @@ app.get("/api/profile/:username", async (c) => {
     const data = await resolveProfileData(username);
     const page = await pageForTab(username, data, tab, after);
     const stale = cached !== null && !isFresh(cached.fetchedAt, TTL_MS.profile);
-    return c.json(profileResponse(data.profile, tab, page, stale ? "cache" : "live", stale));
+    return c.json({ profile: data.profile, tab, page, source: stale ? "cache" : "live", stale });
   } catch (err) {
     if (err instanceof UpstreamError) {
-      if (err.code === "not_found") {
-        await cache.setNegative(username, err.message);
-        return c.json(errBody("not_found", err.message), 404);
-      }
-      if (err.code === "rate_limited") {
-        return c.json(errBody("rate_limited", err.message), 429);
-      }
-      if (err.code === "login_required") {
-        return c.json(errBody("login_required", err.message), 403);
-      }
-      return c.json(errBody("bad_response", err.message), 502);
+      if (err.code === "not_found") await cache.setNegative(username, err.message);
+      return c.json(errBody(err.code, err.message), upstreamStatus(err.code));
     }
     return c.json(errBody("server_error", err instanceof Error ? err.message : "Unknown server error."), 500);
   }
@@ -249,8 +221,7 @@ app.get("/api/post/:code", async (c) => {
       return c.json({ post: cached.data, source: "cache", stale: true });
     }
     if (err instanceof UpstreamError) {
-      const status = err.code === "not_found" ? 404 : err.code === "rate_limited" ? 429 : err.code === "login_required" ? 403 : 502;
-      return c.json(errBody(err.code, err.message), status);
+      return c.json(errBody(err.code, err.message), upstreamStatus(err.code));
     }
     return c.json(errBody("server_error", err instanceof Error ? err.message : "Unknown server error."), 500);
   }
@@ -262,17 +233,15 @@ async function reelsResult(
   ttlMs: number,
   emptyReason: string,
 ): Promise<StoryResultDTO> {
+  const toResult = (items: StoryItemDTO[]): StoryResultDTO =>
+    items.length > 0 ? { available: true, items } : { available: false, reason: emptyReason };
   const cached = await cache.get<StoryItemDTO[]>(cacheKey);
-  if (cached !== null && isFresh(cached.fetchedAt, ttlMs)) {
-    return cached.data.length > 0
-      ? { available: true, items: cached.data }
-      : { available: false, reason: emptyReason };
-  }
+  if (cached !== null && isFresh(cached.fetchedAt, ttlMs)) return toResult(cached.data);
   try {
     const payload = await withRetryOnce(() => getReelsMedia(reelId));
     const items = iphoneStoryItems(payload, reelId);
     await cache.set(cacheKey, items);
-    return items.length > 0 ? { available: true, items } : { available: false, reason: emptyReason };
+    return toResult(items);
   } catch (err) {
     if (cached !== null && isStaleUsable(cached.fetchedAt) && cached.data.length > 0) {
       return { available: true, items: cached.data };

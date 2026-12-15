@@ -27,7 +27,6 @@ async function sourceFiles(dir) {
   return out;
 }
 
-const IMPORT_RE = /import\s+(?:[^'"]*\sfrom\s+)?["']([^"']+)["']/g;
 const BANNED_IMPORTS = [
   "node:fs",
   "node:http",
@@ -77,7 +76,6 @@ for (const dir of ["domain", "infra", "server", "shared", "ui/src"]) {
       if (file.startsWith("server/") && /from\s+["'][^"']*ui\//.test(line)) {
         fail("boundary/renderer-isolation", file, n, "server imports ui code", "Renderer and server share shared/ only", "serve the built ui/ files as static assets instead");
       }
-      void IMPORT_RE;
     });
   }
 }

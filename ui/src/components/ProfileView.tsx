@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { MediaSummary, ProfileDTO, TabName } from "../../../shared/types";
-import { api, ApiError, mediaUrl } from "../api";
+import { api, ApiError, LOGIN_DISABLED, mediaUrl } from "../api";
 import { formatCount } from "../format";
 import { CarouselIcon, CommentIcon, ExpandIcon, GridIcon, HeartIcon, LockIcon, ReelsIcon, TagIcon, VerifiedIcon, XIcon } from "./Icons";
 
@@ -44,6 +44,7 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const reqSeq = useRef(0);
   const [showPic, setShowPic] = useState(false);
+  const skeletonTiles = Array.from({ length: 12 }, (_, i) => <div key={i} className="skeleton-tile" />);
 
   const loadTab = useCallback(
     async (nextTab: TabName) => {
@@ -118,9 +119,7 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
           </div>
         </div>
         <div className="grid" style={{ marginTop: 30 }}>
-          {Array.from({ length: 12 }, (_, i) => (
-            <div key={i} className="skeleton-tile" />
-          ))}
+          {skeletonTiles}
         </div>
       </div>
     );
@@ -147,7 +146,7 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
     );
   }
 
-  const disabledAction = (): void => notify("Anonymous viewer — login actions are disabled.");
+  const disabledAction = (): void => notify(LOGIN_DISABLED);
 
   return (
     <div>
@@ -180,21 +179,19 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
             </div>
           </div>
           <ul className="counts">
-            <li>
-              <span>
-                <strong>{formatCount(profile.mediaCount)}</strong> posts
-              </span>
-            </li>
-            <li>
-              <span>
-                <strong>{formatCount(profile.followers)}</strong> followers
-              </span>
-            </li>
-            <li>
-              <span>
-                <strong>{formatCount(profile.following)}</strong> following
-              </span>
-            </li>
+            {(
+              [
+                ["posts", profile.mediaCount],
+                ["followers", profile.followers],
+                ["following", profile.following],
+              ] as const
+            ).map(([label, value]) => (
+              <li key={label}>
+                <span>
+                  <strong>{formatCount(value)}</strong> {label}
+                </span>
+              </li>
+            ))}
           </ul>
           <div className="bio-wrap">
             {profile.fullName.length > 0 && <p className="bio"><span className="name">{profile.fullName}</span></p>}
@@ -250,9 +247,7 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
 
           {loading ? (
             <div className="grid" style={{ marginTop: 4 }} aria-busy="true">
-              {Array.from({ length: 12 }, (_, i) => (
-                <div key={i} className="skeleton-tile" />
-              ))}
+              {skeletonTiles}
             </div>
           ) : items.length === 0 ? (
             <div className="state-box">
@@ -283,14 +278,9 @@ export function ProfileView({ username, initialTab, notify, onOpenPost, onOpenRe
                     aria-label={`Open ${item.kind} ${item.code}`}
                   >
                     <img src={mediaUrl(item.thumbnailUrl)} alt="" loading="lazy" />
-                    {(item.kind === "reel" || item.kind === "video") && (
+                    {(item.kind === "reel" || item.kind === "video" || item.kind === "carousel") && (
                       <span className="tile-badge">
-                        <ReelsIcon width={20} height={20} />
-                      </span>
-                    )}
-                    {item.kind === "carousel" && (
-                      <span className="tile-badge">
-                        <CarouselIcon width={20} height={20} />
+                        {item.kind === "carousel" ? <CarouselIcon width={20} height={20} /> : <ReelsIcon width={20} height={20} />}
                       </span>
                     )}
                     <span className="tile-hover">

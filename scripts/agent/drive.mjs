@@ -2,7 +2,7 @@
 // Runtime driver CLI (bootstrap 6.2). JSON on stdout, human text on stderr.
 // Verbs: up | down | reset | do profile <u> | do post <code> | expect <k=v> | shot <name> | smoke | live <u>
 import { spawn } from "node:child_process";
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -96,33 +96,23 @@ async function getJson(base, route) {
 
 async function cmdDo(base, what, arg) {
   const started = Date.now();
-  if (what === "profile") {
-    const { status, body } = await getJson(base, `/api/profile/${encodeURIComponent(arg)}`);
-    if (status !== 200) {
-      log(`FAIL drive do profile · HTTP ${status} · ${JSON.stringify(body)}`);
-      return { ok: false, status, body, ms: Date.now() - started };
-    }
-    const data = body;
-    out({
-      ok: true,
-      ms: Date.now() - started,
-      username: data.profile?.username,
-      posts: data.page?.items?.length,
-      source: data.source,
-    });
-    return { ok: true, status, body: data, ms: Date.now() - started };
+  const routes = {
+    profile: [`/api/profile/${encodeURIComponent(arg)}`, (b) => ({ username: b.profile?.username, posts: b.page?.items?.length, source: b.source })],
+    post: [`/api/post/${encodeURIComponent(arg)}`, (b) => ({ code: b.post?.code, items: b.post?.items?.length })],
+  };
+  const route = routes[what];
+  if (route === undefined) {
+    log(`FAIL drive do · unknown action "${what}" · use profile|post`);
+    return { ok: false, status: 400, body: null, ms: 0 };
   }
-  if (what === "post") {
-    const { status, body } = await getJson(base, `/api/post/${encodeURIComponent(arg)}`);
-    if (status !== 200) {
-      log(`FAIL drive do post · HTTP ${status} · ${JSON.stringify(body)}`);
-      return { ok: false, status, body, ms: Date.now() - started };
-    }
-    out({ ok: true, ms: Date.now() - started, code: body.post?.code, items: body.post?.items?.length });
-    return { ok: true, status, body, ms: Date.now() - started };
+  const { status, body } = await getJson(base, route[0]);
+  const ms = Date.now() - started;
+  if (status !== 200) {
+    log(`FAIL drive do ${what} · HTTP ${status} · ${JSON.stringify(body)}`);
+    return { ok: false, status, body, ms };
   }
-  log(`FAIL drive do · unknown action "${what}" · use profile|post`);
-  return { ok: false, status: 400, body: null, ms: 0 };
+  out({ ok: true, ms, ...route[1](body) });
+  return { ok: true, status, body, ms };
 }
 
 async function evalExpect(base, spec) {
@@ -134,29 +124,42 @@ async function evalExpect(base, spec) {
   const key = spec.slice(0, eq);
   const expected = spec.slice(eq + 1);
   const [section, field] = key.split(".");
-  let actual;
-  if (section === "profile") {
-    const { body } = await getJson(base, "/api/profile/fixtureuser");
-    actual = field === "username" ? body?.profile?.username : undefined;
-  } else if (section === "post") {
-    const { body } = await getJson(base, "/api/post/FIXTUREPOST1");
-    actual = field === "code" ? body?.post?.code : undefined;
-  } else if (section === "story") {
-    const { body } = await getJson(base, "/api/story/fixtureuser");
-    actual = field === "available" ? String(body?.available) : undefined;
-  } else {
+  const routes = {
+    profile: ["/api/profile/fixtureuser", (b) => (field === "username" ? b?.profile?.username : undefined)],
+    post: ["/api/post/FIXTUREPOST1", (b) => (field === "code" ? b?.post?.code : undefined)],
+    story: ["/api/story/fixtureuser", (b) => (field === "available" ? String(b?.available) : undefined)],
+  };
+  const route = routes[section];
+  if (route === undefined) {
     log(`FAIL drive expect · unknown section "${section}" · use profile|post|story`);
     return false;
   }
+  const { body } = await getJson(base, route[0]);
+  const actual = route[1](body);
   const pass = String(actual) === expected;
   log(`drive expect ${spec} -> ${pass ? "PASS" : `FAIL (actual=${String(actual)})`}`);
   return pass;
 }
 
+// This machine has Brave, not a Playwright Chromium download; CHROMIUM_PATH still wins when set.
+async function browserExecutable() {
+  const fromEnv = process.env["CHROMIUM_PATH"] ?? "";
+  if (fromEnv.length > 0) return fromEnv;
+  for (const candidate of ["/usr/bin/brave", "/usr/bin/chromium", "/usr/bin/google-chrome"]) {
+    try {
+      await access(candidate);
+      return candidate;
+    } catch {
+      // Try the next candidate.
+    }
+  }
+  return "";
+}
+
 async function cmdShot(name, routePath) {
   const dir = path.join(ROOT, ".agent", "artifacts", "latest", "screenshots");
   await mkdir(dir, { recursive: true });
-  const executablePath = process.env["CHROMIUM_PATH"] ?? "";
+  const executablePath = await browserExecutable();
   let chromium;
   try {
     const pw = await import("playwright-core");

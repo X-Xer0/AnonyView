@@ -1,9 +1,10 @@
+const COUNT_UNITS = ["K", "M", "B"];
+
 export function formatCount(value: number | null): string {
   if (value === null) return "—";
   if (value < 1000) return String(value);
-  if (value < 1000000) return `${trimZeros(value / 1000)}K`;
-  if (value < 1000000000) return `${trimZeros(value / 1000000)}M`;
-  return `${trimZeros(value / 1000000000)}B`;
+  const u = value < 1000000 ? 0 : value < 1000000000 ? 1 : 2;
+  return `${trimZeros(value / 1000 ** (u + 1))}${COUNT_UNITS[u]}`;
 }
 
 function trimZeros(n: number): string {

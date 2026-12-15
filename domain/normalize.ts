@@ -30,22 +30,15 @@ function walkEmbedded(obj: unknown, out: Obj[]): void {
   }
   if (!isObj(obj)) return;
   const bbox = obj["__bbox"];
-  if (isObj(bbox)) {
-    const result = bbox["result"];
-    if (isObj(result)) {
-      const data = result["data"];
-      if (isObj(data)) out.push(data);
-    }
-  }
+  const data = isObj(bbox) && isObj(bbox["result"]) ? bbox["result"]["data"] : undefined;
+  if (isObj(data)) out.push(data);
   for (const v of Object.values(obj)) walkEmbedded(v, out);
 }
 
 /** Extract the `data` objects Instagram embeds in application/json scripts. Never throws. */
 export function extractPageData(html: string): Obj[] {
   const out: Obj[] = [];
-  const re = /<script[^>]*type="application\/json"[^>]*>(.*?)<\/script>/gs;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(html)) !== null) {
+  for (const match of html.matchAll(/<script[^>]*type="application\/json"[^>]*>(.*?)<\/script>/gs)) {
     const body = match[1];
     if (body === undefined) continue;
     try {
@@ -132,20 +125,18 @@ function mediaKind(node: Obj): MediaKind {
   return "image";
 }
 
+const stpOf = (url: string): string => /[?&]stp=([^&]+)/.exec(url)?.[1] ?? "";
+
 /** Logged-out candidates often carry only a url: width lives in the `stp` size segment (s1080x1080, p720x720). No size segment means the original rendition. */
 export function candidateWidth(url: string, explicit: unknown): number {
   const fromField = asNum(explicit);
   if (fromField !== null) return fromField;
-  const stp = /[?&]stp=([^&]+)/.exec(url)?.[1] ?? "";
-  const sized = /(\d{2,5})x\d{2,5}/.exec(stp);
+  const sized = /(\d{2,5})x\d{2,5}/.exec(stpOf(url));
   if (sized?.[1] !== undefined) return Number(sized[1]);
   return Number.POSITIVE_INFINITY;
 }
 
-function isCropVariant(url: string): boolean {
-  const stp = /[?&]stp=([^&]+)/.exec(url)?.[1] ?? "";
-  return /^c\d/.test(stp);
-}
+const isCropVariant = (url: string): boolean => /^c\d/.test(stpOf(url));
 
 interface Candidate {
   url: string;
@@ -166,21 +157,12 @@ function toCandidates(list: unknown): Candidate[] {
 }
 
 function pickLargest(cands: Candidate[]): Candidate | null {
-  let best: Candidate | null = null;
-  for (const cand of cands) {
-    if (best === null) {
-      best = cand;
-      continue;
-    }
+  return cands.reduce<Candidate | null>((best, cand) => {
+    if (best === null) return cand;
     const candW = cand.width ?? 0;
     const bestW = best.width ?? 0;
-    if (candW > bestW) {
-      best = cand;
-    } else if (candW === bestW && isCropVariant(best.url) && !isCropVariant(cand.url)) {
-      best = cand;
-    }
-  }
-  return best;
+    return candW > bestW || (candW === bestW && isCropVariant(best.url) && !isCropVariant(cand.url)) ? cand : best;
+  }, null);
 }
 
 function deepThumbnail(node: Obj): string {
@@ -219,12 +201,9 @@ export function toPage(connection: Obj | null): PageDTO {
     return { items: [], endCursor: null, hasNextPage: false, partial: true };
   }
   const edges = Array.isArray(connection["edges"]) ? (connection["edges"] as unknown[]) : [];
-  const items: MediaSummary[] = [];
-  for (const edge of edges) {
-    const node = isObj(edge) ? edge["node"] : undefined;
-    const summary = toMediaSummary(node);
-    if (summary !== null) items.push(summary);
-  }
+  const items = edges
+    .map((edge) => toMediaSummary(isObj(edge) ? edge["node"] : undefined))
+    .filter((s): s is MediaSummary => s !== null);
   const pageInfo = connection["page_info"];
   let endCursor: string | null = null;
   let hasNextPage = false;
@@ -264,16 +243,11 @@ export function iphoneStoryItems(payload: unknown, reelId: string): StoryItemDTO
   if (!isObj(reels)) return [];
   const reel = reels[reelId];
   if (!isObj(reel) || !Array.isArray(reel["items"])) return [];
-  const out: StoryItemDTO[] = [];
-  for (const raw of reel["items"] as unknown[]) {
-    if (!isObj(raw)) continue;
-    const video = videoItem(raw);
-    const image = imageItem(raw);
-    const best = video ?? image;
-    if (best === null) continue;
-    out.push({ type: best.type, url: best.url, takenAt: asNum(raw["taken_at"]) });
-  }
-  return out;
+  return (reel["items"] as unknown[]).flatMap((raw) => {
+    if (!isObj(raw)) return [];
+    const best = videoItem(raw) ?? imageItem(raw);
+    return best === null ? [] : [{ type: best.type, url: best.url, takenAt: asNum(raw["taken_at"]) }];
+  });
 }
 
 function captionText(node: Obj): string {
