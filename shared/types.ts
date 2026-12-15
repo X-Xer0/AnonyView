@@ -27,6 +27,7 @@ export interface MediaSummary {
   kind: MediaKind;
   thumbnailUrl: string;
   permalink: string;
+  /** Unix seconds (normalised from any millisecond-shaped source value). */
   takenAt: number | null;
   likeCount: number | null;
   commentCount: number | null;

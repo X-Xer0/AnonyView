@@ -183,7 +183,7 @@ describe("logged-out rendition choice", () => {
   it("parses width from the stp size segment when the field is absent", () => {
     expect(candidateWidth(cdn("dst-jpg_e35_s1080x1080_tt6"), undefined)).toBe(1080);
     expect(candidateWidth(cdn("dst-jpg_e35_p720x720_tt6"), undefined)).toBe(720);
-    expect(candidateWidth(cdn("dst-jpg_e35_tt6"), undefined)).toBe(Number.POSITIVE_INFINITY);
+    expect(candidateWidth(cdn("dst-jpg_e35_tt6"), undefined)).toBeNull();
     expect(candidateWidth(cdn("dst-jpg_e35_s150x150_tt6"), 640)).toBe(640);
   });
 
