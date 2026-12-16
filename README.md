@@ -105,6 +105,15 @@ GraphQL doc_ids over time; failures degrade to cached/partial states.
 - Only public profiles can be viewed. Do not use this to access private
   content; the app deliberately cannot.
 
+## Android app
+
+A standalone native Android app (Kotlin + Jetpack Compose) lives in
+[`android/`](android/README.md) — same features, no PC or local server
+needed. Min Android 11 (API 30), built on SDK 35 for arm64 devices
+(Realme 5 Pro class). Download `AnonyView.apk` from the GitHub release on
+this repo and sideload it, or build with
+`cd android && ./gradlew :app:assembleRelease`.
+
 ## License
 
 Private project. No license is granted; all rights reserved.

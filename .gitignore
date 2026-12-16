@@ -8,10 +8,11 @@ coverage/
 .env.*
 !.env.example
 *.log
-core
+/core
 .DS_Store
 .vscode/
 .idea/
 .agent/driver.json
 .agent/artifacts/*
 !.agent/artifacts/.gitkeep
+*.apk
