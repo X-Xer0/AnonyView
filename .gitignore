@@ -16,3 +16,11 @@ coverage/
 .agent/artifacts/*
 !.agent/artifacts/.gitkeep
 *.apk
+
+*.jks
+*.keystore
+*.p12
+.agent/driver*
+.agent/private/
+.agent/fixtures/
+dist-pages/

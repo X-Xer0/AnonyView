@@ -1,151 +1,111 @@
 package com.anonyview.app.data
 
+import com.anonyview.app.domain.boundedObject
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
-import java.util.UUID
 
 object TtlMs {
-  const val PROFILE = 5 * 60 * 1000L
-  const val PAGE = 2 * 60 * 1000L
-  const val POST = 10 * 60 * 1000L
-  const val NEGATIVE = 60 * 1000L
-  const val STALE_MAX = 24 * 60 * 60 * 1000L
+  const val PROFILE = 5 * 60_000L
+  const val PAGE = 2 * 60_000L
+  const val POST = 10 * 60_000L
+  const val NEGATIVE = 60_000L
+  const val STALE_MAX = 24 * 60 * 60_000L
 }
 
 data class CacheEntry<T>(val fetchedAt: Long, val data: T)
 
-/**
- * Disk cache mirroring infra/cache.ts: sha256-hex filenames, versioned
- * key-bound entries, atomic tmp+rename writes, best-effort set.
- * This cache stores DTO JSON (see ModelsJson), never serialized HTML.
- */
-class FileCache(private val dir: File) {
-  private var lastSweepAt = 0L
+/** One bounded store. Every reader sees the old or new file and never a copy in progress. */
+class FileCache(
+  private val dir: File,
+  private val now: () -> Long = System::currentTimeMillis,
+  private val replace: (File, File) -> Unit = { temp, target ->
+    Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+  },
+) {
+  private var nextSweep = 0L
+  private var writes = 0
+  private val invalidated = mutableSetOf<String>()
 
-  private fun keyFile(key: String): File {
-    val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
-    val hex = digest.joinToString("") { "%02x".format(it) }.take(32)
-    return File(dir, "$hex.json")
+  private fun file(key: String): File {
+    val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray())
+    return File(dir, digest.take(16).joinToString("") { "%02x".format(it) } + ".json")
   }
 
-  fun get(key: String): CacheEntry<JSONObject>? {
+  private fun read(file: File): JSONObject? = try {
+    if (!file.isFile || file.length() !in 1..MAX_ENTRY) null else boundedObject(file.readText())
+  } catch (_: IOException) { null }
+
+  @Synchronized fun get(key: String): CacheEntry<JSONObject>? {
+    sweep()
+    if (key in invalidated) return null
+    val envelope = read(file(key)) ?: return null
+    if (envelope.opt("v") != VERSION || envelope.opt("key") != key) return null
+    val stamp = envelope.opt("fetchedAt")
+    if (stamp !is Long && stamp !is Int) return null
+    val fetched = (stamp as Number).toLong()
+    if (fetched < 0 || now() - fetched !in 0 until TtlMs.STALE_MAX) return null
+    return CacheEntry(fetched, envelope.optJSONObject("data") ?: return null)
+  }
+
+  @Synchronized fun put(key: String, data: JSONObject, fetched: Long = now()): Boolean {
+    val text = JSONObject().put("v", VERSION).put("key", key).put("fetchedAt", fetched).put("data", data).toString()
+    if (text.toByteArray().size > MAX_ENTRY) return false
     return try {
-      val parsed = JSONObject(keyFile(key).readText(Charsets.UTF_8))
-      if (parsed.optInt("v", -1) != CACHE_VERSION || parsed.optString("key") != key) return null
-      val fetchedAt = parsed.optLong("fetchedAt", Long.MIN_VALUE)
-      if (fetchedAt == Long.MIN_VALUE || fetchedAt > System.currentTimeMillis() + FUTURE_SKEW_MS) return null
-      val data = parsed.optJSONObject("data") ?: return null
-      CacheEntry(fetchedAt, data)
-    } catch (_: Exception) {
-      null
-    }
-  }
-
-  fun getArray(key: String): CacheEntry<org.json.JSONArray>? {
-    return try {
-      val parsed = JSONObject(keyFile(key).readText(Charsets.UTF_8))
-      if (parsed.optInt("v", -1) != CACHE_VERSION || parsed.optString("key") != key) return null
-      val fetchedAt = parsed.optLong("fetchedAt", Long.MIN_VALUE)
-      if (fetchedAt == Long.MIN_VALUE || fetchedAt > System.currentTimeMillis() + FUTURE_SKEW_MS) return null
-      val data = parsed.optJSONArray("data") ?: return null
-      CacheEntry(fetchedAt, data)
-    } catch (_: Exception) {
-      null
-    }
-  }
-
-  /** Best-effort by design: a cache failure must never fail a request. */
-  @Synchronized
-  fun setObject(key: String, data: JSONObject) {
-    try {
       dir.mkdirs()
-      val entry = JSONObject().apply {
-        put("v", CACHE_VERSION)
-        put("key", key)
-        put("fetchedAt", System.currentTimeMillis())
-        put("data", data)
-      }
-      writeAtomic(keyFile(key), entry.toString())
-      maybeSweep()
-    } catch (_: Exception) {
-      // swallow — cache is an optimization, not a requirement
-    }
-  }
-
-  @Synchronized
-  fun setArray(key: String, data: org.json.JSONArray) {
-    try {
-      dir.mkdirs()
-      val entry = JSONObject().apply {
-        put("v", CACHE_VERSION)
-        put("key", key)
-        put("fetchedAt", System.currentTimeMillis())
-        put("data", data)
-      }
-      writeAtomic(keyFile(key), entry.toString())
-      maybeSweep()
-    } catch (_: Exception) {
-    }
-  }
-
-  private fun writeAtomic(target: File, text: String) {
-    val tmp = File(dir, "${target.name}.${UUID.randomUUID()}.tmp")
-    tmp.writeText(text, Charsets.UTF_8)
-    if (!tmp.renameTo(target)) {
-      // renameTo can fail across odd filesystems; fall back to copy+delete.
-      tmp.copyTo(target, overwrite = true)
-      tmp.delete()
-    }
-  }
-
-  private fun maybeSweep() {
-    val now = System.currentTimeMillis()
-    if (now - lastSweepAt < SWEEP_INTERVAL_MS) return
-    lastSweepAt = now
-    val cutoff = now - TtlMs.STALE_MAX
-    dir.listFiles()?.forEach { f ->
-      if (f.name.endsWith(".json") && f.lastModified() < cutoff) f.delete()
-    }
-  }
-
-  fun getNegative(key: String): String? {
-    val entry = get("neg:$key") ?: return null
-    if (System.currentTimeMillis() - entry.fetchedAt > TtlMs.NEGATIVE) return null
-    val msg = entry.data.optString("message", "")
-    return msg.ifEmpty { null }
-  }
-
-  fun setNegative(key: String, message: String) {
-    setObject("neg:$key", JSONObject().put("message", message))
-  }
-
-  fun recentUsernames(limit: Int): List<String> {
-    val files =
-      dir.listFiles()?.filter { it.name.endsWith(".json") }?.sortedByDescending { it.lastModified() }?.take(64)
-        ?: return emptyList()
-    val cutoff = System.currentTimeMillis() - TtlMs.STALE_MAX
-    val seen = linkedSetOf<String>()
-    val found = mutableListOf<Pair<Long, String>>()
-    for (f in files) {
+      val tmp = File.createTempFile("dto", ".tmp", dir)
       try {
-        val parsed = JSONObject(f.readText(Charsets.UTF_8))
-        val key = parsed.optString("key", "")
-        val fetchedAt = parsed.optLong("fetchedAt", 0L)
-        if (key.startsWith("profile:") && fetchedAt >= cutoff) {
-          val username = key.removePrefix("profile:")
-          if (seen.add(username)) found.add(fetchedAt to username)
-        }
-      } catch (_: Exception) {
-        continue
+        tmp.writeText(text)
+        replace(tmp, file(key))
+        invalidated.remove(key)
+      } finally { tmp.delete() }
+      writes++
+      sweep()
+      true
+    } catch (_: IOException) { false }
+  }
+
+  @Synchronized fun remove(key: String) {
+    val file = file(key)
+    if (file.exists() && !file.delete()) invalidated.add(key)
+  }
+
+  @Synchronized fun removeOwner(username: String, previousId: String?) {
+    dir.listFiles()?.filter { it.name.endsWith(".json") }?.forEach { target ->
+      val envelope = read(target) ?: return@forEach
+      val key = envelope.opt("key") as? String ?: return@forEach
+      val direct = key.startsWith("direct:post:") && previousId != null &&
+        envelope.optJSONObject("data")?.opt("ownerId") == previousId
+      if (key.startsWith("owner:$username:") || direct) remove(key)
+    }
+  }
+
+  @Synchronized fun clear() {
+    dir.listFiles()?.forEach { if (it.extension == "json" || it.extension == "tmp") it.delete() }
+  }
+
+  private fun sweep() {
+    val time = now()
+    if (time < nextSweep && writes < 12) return
+    nextSweep = time + 15 * 60_000
+    writes = 0
+    var bytes = 0L
+    var count = 0
+    dir.listFiles()?.sortedByDescending { it.lastModified() }?.forEach {
+      val age = time - it.lastModified()
+      if (it.extension == "tmp" && age > 60_000) it.delete()
+      if (it.extension == "json") {
+        bytes += it.length()
+        if (++count > 512 || bytes > 32L * 1024 * 1024 || age >= TtlMs.STALE_MAX) it.delete()
       }
     }
-    return found.sortedByDescending { it.first }.take(limit).map { it.second }
   }
 
   companion object {
-    private const val CACHE_VERSION = 2
-    private const val SWEEP_INTERVAL_MS = 60 * 60 * 1000L
-    private const val FUTURE_SKEW_MS = 60_000L
+    const val VERSION = 3
+    private const val MAX_ENTRY = 2L * 1024 * 1024
   }
 }

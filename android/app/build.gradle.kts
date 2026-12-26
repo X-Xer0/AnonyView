@@ -4,6 +4,11 @@ plugins {
   alias(libs.plugins.kotlin.android)
 }
 
+val versions = rootProject.file("versions.txt").readLines()
+  .filter { it.isNotBlank() }
+  .map { line -> line.substringBefore(" ").toInt() to line.substringAfter(" ") }
+require(versions.zipWithNext().all { (a, b) -> a.first < b.first }) { "Version codes must increase" }
+
 android {
   namespace = "com.anonyview.app"
   // Built/tested with SDK 35; runs on Android 11 (API 30) and newer.
@@ -12,8 +17,8 @@ android {
     applicationId = "com.anonyview.app"
     minSdk = 30
     targetSdk = 35
-    versionCode = 1
-    versionName = "1.0.0"
+    versionCode = versions.last().first
+    versionName = versions.last().second
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     // Realme 5 Pro (Snapdragon 712): arm64-v8a only keeps the APK lean.
     ndk {
@@ -25,9 +30,25 @@ android {
     release {
       isMinifyEnabled = true
       isShrinkResources = true
-      // Personal sideload build: sign with the standard debug key so the APK installs as-is.
-      signingConfig = signingConfigs.getByName("debug")
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+    }
+    debug {
+      applicationIdSuffix = ".debug"
+      versionNameSuffix = "-debug"
+    }
+    create("personal") {
+      initWith(getByName("release"))
+      applicationIdSuffix = ".personal"
+      versionNameSuffix = "-personal"
+      signingConfig = signingConfigs.getByName("debug")
+      matchingFallbacks += "release"
+    }
+  }
+  for (variant in listOf("debug", "personal")) {
+    sourceSets.getByName(variant) {
+      java.srcDir("src/fixture/kotlin")
+      res.srcDir("src/fixture/res")
+      manifest.srcFile("src/fixture/AndroidManifest.xml")
     }
   }
   compileOptions {
@@ -40,11 +61,7 @@ android {
     buildConfig = false
     shaders = false
   }
-  packaging {
-    resources {
-      excludes += "/META-INF/{AL2.0,LGPL2.1}"
-    }
-  }
+  packaging.resources.merges += setOf("META-INF/AL2.0", "META-INF/LGPL2.1", "META-INF/LICENSE*", "META-INF/NOTICE*")
 }
 
 kotlin {
@@ -83,6 +100,13 @@ dependencies {
   implementation(libs.coil.network.okhttp)
   implementation(libs.media3.exoplayer)
   implementation(libs.media3.ui)
+  implementation(libs.media3.okhttp)
+
+  androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+  androidTestImplementation(libs.androidx.test.ext.junit)
+  androidTestImplementation(libs.androidx.test.runner)
+  debugImplementation(libs.androidx.compose.ui.test.manifest)
+  add("personalImplementation", libs.androidx.compose.ui.test.manifest)
 
   testImplementation(libs.junit)
   testImplementation(libs.org.json)

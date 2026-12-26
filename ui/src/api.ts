@@ -1,120 +1,152 @@
-import type {
-  MediaDetailDTO,
-  ProfileResponseDTO,
-  StoryResultDTO,
-  TabName,
-} from "../../shared/types";
+import type { PostResponseDTO, ProfileResponseDTO, RecentDTO, StoryResultDTO, TabName } from "../../shared/types";
+import { isPostResponse, isProfileResponse, isRecent, isStoryResult } from "../../shared/validation";
+import { browserHistory } from "./browserHistory";
+import { apiUrl, hosted } from "./connection";
+import { ApiError } from "./errors";
 
-export class ApiError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-    readonly status: number,
-  ) {
-    super(message);
-    this.name = "ApiError";
+export interface Owner {
+  username: string;
+  userId: string;
+}
+
+
+export type HistoryChange =
+  | { type: "visit"; username: string; revision: number }
+  | { type: "clear" }
+  | { type: "enable"; enabled: boolean };
+
+// The local server enforces an 18-second budget including queue time and body reads.
+const REQUEST_TIMEOUT_MS = hosted ? 30_000 : 20_000;
+const handles = new Map<string, string>();
+function registerMedia(body: unknown) {
+  if (!hosted || !isRecord(body) || !isRecord(body.media)) return;
+  for (const [url, handle] of Object.entries(body.media)) {
+    if (typeof handle !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(handle)) continue;
+    handles.delete(url);
+    handles.set(url, handle);
+    if (handles.size > 2048) handles.delete(handles.keys().next().value ?? "");
   }
 }
+let cooldownUntil = 0;
 
-const REQUEST_TIMEOUT_MS = 20000;
-
-function combinedSignal(caller: AbortSignal | undefined): AbortSignal {
-  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  return caller !== undefined ? AbortSignal.any([caller, timeout]) : timeout;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-async function getJson<T>(url: string, callerSignal?: AbortSignal): Promise<T> {
-  let res: Response;
+function serverError(status: number, payload: unknown): ApiError {
+  const error = isRecord(payload) && isRecord(payload.error) ? payload.error : {};
+  const fallback = status === 429 ? "rate_limited" : status === 403 ? "denied" : status === 404 ? "not_found"
+    : status >= 500 ? "temporary" : "bad_response";
+  const code = typeof error.code === "string" ? error.code : fallback;
+  const delay = error.retryAfterMs;
+  const now = Date.now();
+  const retryAt = typeof delay === "number" && Number.isSafeInteger(delay) && delay > 0 && delay <= 8.64e15 - now
+    ? now + delay : null;
+  if (code === "rate_limited" && retryAt) cooldownUntil = Math.max(cooldownUntil, retryAt);
+  return new ApiError(code, retryAt);
+}
+
+async function getJson(path: string, caller?: AbortSignal, method = "GET"): Promise<unknown> {
+  if (caller?.aborted) throw new ApiError("aborted");
+  if (!path.startsWith("/api/recent") && cooldownUntil > Date.now()) {
+    throw new ApiError("rate_limited", cooldownUntil);
+  }
+  const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const signal = caller ? AbortSignal.any([caller, deadline]) : deadline;
+  let response: Response | undefined;
   try {
-    res = await fetch(url, { headers: { Accept: "application/json" }, signal: combinedSignal(callerSignal) });
-  } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
-      if (callerSignal?.aborted) throw new ApiError("aborted", "Request cancelled.", 499);
-      throw new ApiError("timeout", "The local server took too long to respond.", 0);
-    }
-    throw new ApiError("network", `Could not reach the local server: ${err instanceof Error ? err.message : String(err)}`, 0);
+    response = await fetch(apiUrl(hosted ? "/api/read" : path), {
+      ...(hosted ? {method:"POST", body:path} : {method}),
+      signal, headers: { Accept: "application/json" },
+      credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+    });
+    const body: unknown = await response.json();
+    signal.throwIfAborted();
+    if (response.status !== 200) throw serverError(response.status, body);
+    registerMedia(body);
+    return body;
+  } catch (error) {
+    if (caller?.aborted) throw new ApiError("aborted");
+    if (deadline.aborted || (error instanceof Error && error.name === "TimeoutError")) throw new ApiError("timeout");
+    if (error instanceof ApiError) throw error;
+    if (response && !response.ok) throw serverError(response.status, null);
+    if (error instanceof SyntaxError) throw new ApiError("bad_response");
+    throw new ApiError("network");
   }
-  const body = (await res.json().catch(() => null)) as unknown;
-  if (!res.ok) {
-    const shaped = body as { error?: { code?: string; message?: string } } | null;
-    throw new ApiError(shaped?.error?.code ?? "server_error", shaped?.error?.message ?? `Server returned HTTP ${res.status}.`, res.status);
+}
+
+function parameters(owner: Owner | null, refresh: boolean): URLSearchParams {
+  const params = new URLSearchParams();
+  if (owner) {
+    params.set("owner", owner.userId);
+    params.set("username", owner.username);
   }
-  return body as T;
+  if (refresh) params.set("refresh", "1");
+  return params;
 }
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-function malformed(what: string): ApiError {
-  return new ApiError("server_error", `The server returned an unexpected ${what} response.`, 502);
-}
-
-function isProfileResponse(v: unknown): v is ProfileResponseDTO {
-  return (
-    isRecord(v) &&
-    isRecord(v["profile"]) &&
-    isRecord(v["page"]) &&
-    Array.isArray(v["page"]["items"]) &&
-    typeof v["tab"] === "string" &&
-    typeof v["source"] === "string"
-  );
-}
-
-function isPostResponse(v: unknown): v is { post: MediaDetailDTO } {
-  return isRecord(v) && isRecord(v["post"]) && Array.isArray(v["post"]["items"]) && typeof v["post"]["code"] === "string";
-}
-
-function isStoryResult(v: unknown): v is StoryResultDTO {
-  return (
-    isRecord(v) &&
-    ((v["available"] === true && Array.isArray(v["items"])) || (v["available"] === false && typeof v["reason"] === "string"))
-  );
-}
-
-async function getProfile(username: string, tab: TabName, after: string | null, signal?: AbortSignal): Promise<ProfileResponseDTO> {
-  const params = new URLSearchParams({ tab });
-  if (after !== null) params.set("after", after);
-  const body = await getJson<unknown>(`/api/profile/${encodeURIComponent(username)}?${params.toString()}`, signal);
-  if (!isProfileResponse(body)) throw malformed("profile");
-  return body;
-}
-
-async function getPost(code: string, kind: "post" | "reel", signal?: AbortSignal): Promise<MediaDetailDTO> {
-  const body = await getJson<unknown>(`/api/post/${encodeURIComponent(code)}?kind=${kind}`, signal);
-  if (!isPostResponse(body)) throw malformed("post");
-  return body.post;
-}
-
-async function getStoryResult(url: string, signal?: AbortSignal): Promise<StoryResultDTO> {
-  const body = await getJson<unknown>(url, signal);
-  if (!isStoryResult(body)) throw malformed("story");
-  return body;
-}
-
-export const LOGIN_DISABLED = "Anonymous viewer — login actions are disabled.";
-
-/** Route Instagram CDN media through the local proxy. Signed links expire; the proxy streams and caches them. */
 export function mediaUrl(original: string): string {
-  return original.length === 0 ? "" : `/api/media?u=${encodeURIComponent(original)}`;
+  if (hosted) {
+    const handle = handles.get(original);
+    return handle ? apiUrl("/api/media?handle=" + handle) : "";
+  }
+  return original.length === 0 ? "" : apiUrl(`/api/media?u=${encodeURIComponent(original)}`);
 }
 
 export const api = {
-  profile(username: string, tab: TabName, after: string | null, signal?: AbortSignal): Promise<ProfileResponseDTO> {
-    return getProfile(username, tab, after, signal);
+  async profile(
+    username: string,
+    tab: TabName,
+    request: { cursor: string | null; owner: string | null; refresh: boolean },
+    signal: AbortSignal,
+  ): Promise<ProfileResponseDTO> {
+    const params = new URLSearchParams({ tab });
+    if (request.cursor !== null) params.set("after", request.cursor);
+    if (request.owner !== null) params.set("owner", request.owner);
+    if (request.refresh) params.set("refresh", "1");
+    const body = await getJson(`/api/profile/${encodeURIComponent(username)}?${params}`, signal);
+    if (!isProfileResponse(body) || body.tab !== tab) throw new ApiError("bad_response");
+    if (body.profile.username !== username || (request.owner !== null && body.profile.userId !== request.owner)) {
+      throw new ApiError("owner_changed");
+    }
+    return body;
   },
-  post(code: string, kind: "post" | "reel", signal?: AbortSignal): Promise<MediaDetailDTO> {
-    return getPost(code, kind, signal);
+
+  async post(code: string, kind: "post" | "reel", owner: Owner | null, signal: AbortSignal, refresh = false): Promise<PostResponseDTO> {
+    const params = parameters(owner, refresh);
+    params.set("kind", kind);
+    const body = await getJson(`/api/post/${encodeURIComponent(code)}?${params}`, signal);
+    if (!isPostResponse(body) || body.post.code !== code) throw new ApiError("bad_response");
+    return body;
   },
-  story(username: string, signal?: AbortSignal): Promise<StoryResultDTO> {
-    return getStoryResult(`/api/story/${encodeURIComponent(username)}`, signal);
+
+  async story(owner: Owner, highlightId: string | null, signal: AbortSignal, refresh = false): Promise<StoryResultDTO> {
+    const params = parameters(owner, refresh);
+    if (!highlightId) params.delete("username");
+    const resource = highlightId ? `highlight/${encodeURIComponent(highlightId)}` : `story/${encodeURIComponent(owner.username)}`;
+    const body = await getJson(`/api/${resource}?${params}`, signal);
+    if (!isStoryResult(body)) throw new ApiError("bad_response");
+    return body;
   },
-  highlight(id: string, signal?: AbortSignal): Promise<StoryResultDTO> {
-    return getStoryResult(`/api/highlight/${encodeURIComponent(id)}`, signal);
-  },
-  async recent(signal?: AbortSignal): Promise<string[]> {
-    const body = await getJson<unknown>("/api/recent", signal);
-    if (!isRecord(body) || !Array.isArray(body["usernames"])) throw malformed("recent");
-    return (body["usernames"] as unknown[]).filter((u): u is string => typeof u === "string");
+
+  async recent(signal?: AbortSignal, change?: HistoryChange): Promise<RecentDTO> {
+    if (hosted) return browserHistory(signal, change);
+    const path = "/api/recent";
+    let body: unknown;
+    switch (change?.type) {
+      case "visit":
+        body = await getJson(`${path}?username=${encodeURIComponent(change.username)}&revision=${change.revision}`, signal, "POST");
+        break;
+      case "enable":
+        body = await getJson(`${path}?enabled=${Number(change.enabled)}`, signal, "PUT");
+        break;
+      case "clear":
+        body = await getJson(path, signal, "DELETE");
+        break;
+      default:
+        body = await getJson(path, signal);
+    }
+    if (!isRecent(body)) throw new ApiError("bad_response");
+    return body;
   },
 };

@@ -1,60 +1,18 @@
-- id: open-profile-by-username
-  name: Open a public profile by username
-  entry: /u/fixtureuser
-  driver: drive do profile fixtureuser
-  asserts:
-    - profile.username == fixtureuser
-    - at least one post in page.items
-  artifacts: [profile.png, summary.md]
-
-- id: open-profile-by-url
-  name: Open a public profile from a pasted URL
-  entry: /u/fixtureuser
-  driver: drive do profile fixtureuser
-  asserts:
-    - username parser maps https://www.instagram.com/fixtureuser/ to profile fixtureuser (domain tests)
-    - profile.username == fixtureuser
-  artifacts: [summary.md]
-
-- id: open-post-and-reel
-  name: Open a post from the grid and a reel in the reel pager
-  entry: /p/FIXTUREPOST1
-  driver: drive do post FIXTUREPOST1
-  asserts:
-    - post.code == FIXTUREPOST1
-    - post.items has at least one playable item
-  artifacts: [post.png, summary.md]
-
-- id: story-unavailable-logged-out
-  name: Story requests degrade honestly without login (fixture mode)
-  entry: /api/story/fixtureuser
-  driver: drive expect story.available=false
-  asserts:
-    - story.available == false
-  artifacts: [summary.md]
-
-- id: highlight-items-fixture
-  name: Highlight items load in fixture mode
-  entry: /api/highlight/17900000000000001
-  driver: drive do profile fixtureuser
-  asserts:
-    - highlight endpoint returns available=true with fixture items (server tests)
-  artifacts: [summary.md]
-
-- id: media-proxy-fixture
-  name: Media proxy serves placeholders instead of dead CDN links in fixture mode
-  entry: /api/media?u=https://scontent.cdninstagram.com/fixture-1.jpg
-  driver: drive shot profile /u/fixtureuser
-  asserts:
-    - media response is image/svg+xml with a sandbox CSP (server tests)
-    - screenshots contain no broken-image glyphs
-  artifacts: [profile.png, summary.md]
-
-- id: private-profile-state
-  name: Private profiles show the locked state and expose no media or highlights
-  entry: /u/<private-user>
-  driver: (live only)
-  asserts:
-    - profile.isPrivate == true
-    - profile.highlights is empty and page.items is empty (server strips highlights)
-  artifacts: [summary.md]
+# Run make verify-full after browser setup. Evidence is under .agent/artifacts/latest/.
+command: node scripts/agent/drive.mjs smoke
+runner: scripts/agent/journeys.mjs
+flows:
+  - { input: "invalid handle and pasted profile URL", evidence: [home, profile] }
+  - { input: "expand avatar, Escape, restore focus", evidence: [avatar] }
+  - { input: "post detail and browser Back", evidence: [post] }
+  - { input: "carousel ArrowRight and item position", evidence: [carousel] }
+  - { input: "highlight success and recoverable failure", evidence: [highlight, highlight-failure] }
+  - { input: "activate Reels by keyboard, play, pause, unmute, return", evidence: [reel] }
+  - { input: "tagged unavailable", evidence: [tagged] }
+  - { input: "story item navigation", evidence: [story] }
+  - { input: "private without media and verified empty", evidence: [private, empty] }
+  - { input: "preserve cursor on 503, recover three pages", evidence: [retry, recovered] }
+  - { input: "dark narrow and landscape controls", evidence: [narrow, landscape] }
+  - { input: "forced colors, recent visits and clearing", evidence: [recents] }
+  - { input: "300 tiles twice", evidence: [long-cold, long-warm, perf.json] }
+  - { input: "Pages cross-origin media, reload and isolated local histories", evidence: [pages] }

@@ -1,6 +1,6 @@
 package com.anonyview.app.core
 
-import java.text.SimpleDateFormat
+import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
 
@@ -9,10 +9,9 @@ object Format {
   private val units = listOf("K", "M", "B", "T")
 
   fun count(value: Long?): String {
-    if (value == null) return "—"
-    val sign = if (value < 0) "-" else ""
-    var scaled = kotlin.math.abs(value).toDouble()
-    if (scaled < 1000) return "$sign${scaled.toLong()}"
+    if (value == null || value < 0) return "—"
+    var scaled = value.toDouble()
+    if (scaled < 1000) return "${scaled.toLong()}"
     var unit = -1
     while (scaled >= 1000 && unit < units.size - 1) {
       scaled /= 1000
@@ -22,7 +21,7 @@ object Format {
       scaled /= 1000
       unit++
     }
-    return "$sign${trimZeros(scaled)}${units[unit]}"
+    return "${trimZeros(scaled)}${units[unit]}"
   }
 
   private fun trimZeros(n: Double): String {
@@ -31,9 +30,9 @@ object Format {
   }
 
   fun date(unixSeconds: Long?): String {
-    if (unixSeconds == null || unixSeconds <= 0) return ""
+    if (unixSeconds == null || unixSeconds !in 1..com.anonyview.app.domain.LAST_DATE) return ""
     return try {
-      SimpleDateFormat("MMMM d, yyyy", Locale.getDefault()).format(Date(unixSeconds * 1000))
+      DateFormat.getDateInstance(DateFormat.LONG, Locale.getDefault()).format(Date(unixSeconds * 1000))
     } catch (_: Exception) {
       ""
     }

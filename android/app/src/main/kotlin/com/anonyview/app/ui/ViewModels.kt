@@ -4,290 +4,115 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.anonyview.app.data.AnonyRepository
-import com.anonyview.app.data.QueueFullException
-import com.anonyview.app.data.ResolvedPage
-import com.anonyview.app.data.ResolvedProfile
-import com.anonyview.app.data.TtlMs
-import com.anonyview.app.data.UpstreamException
-import com.anonyview.app.domain.MediaDetailDTO
-import com.anonyview.app.domain.MediaSummary
-import com.anonyview.app.domain.ProfileDTO
-import com.anonyview.app.domain.StoryResultDTO
-import com.anonyview.app.domain.TabName
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
+import com.anonyview.app.data.*
+import com.anonyview.app.domain.*
+import kotlinx.coroutines.*
 
-sealed interface StoryTarget {
-  val username: String
-  val avatar: String
-
-  data class UserStory(override val username: String, override val avatar: String) : StoryTarget
-
-  data class Highlight(
-    val id: String,
-    val title: String,
-    val cover: String,
-    override val username: String,
-    override val avatar: String,
-  ) : StoryTarget
-}
+enum class FeedPhase { INITIAL, READY, APPENDING, PAUSED, RETRYABLE, EXHAUSTED, DENIED, INCOMPLETE }
 
 data class ProfileUiState(
-  val tab: TabName = TabName.POSTS,
+  val tab: TabName,
+  val phase: FeedPhase = FeedPhase.INITIAL,
   val profile: ProfileDTO? = null,
   val items: List<MediaSummary> = emptyList(),
-  val endCursor: String? = null,
-  val hasNext: Boolean = false,
-  val partial: Boolean = false,
-  val sourceIsCache: Boolean = false,
-  val stale: Boolean = false,
-  val loadingInitial: Boolean = true,
-  val loadingTab: Boolean = false,
-  val loadingMore: Boolean = false,
-  val loadMoreFailed: Boolean = false,
-  val error: String? = null,
-)
+  val cursor: String? = null,
+  val visited: Set<String> = emptySet(),
+  val sources: List<Provenance> = emptyList(),
+  val incomplete: Boolean = false,
+  val failure: UpstreamException? = null,
+) {
+  fun accepted(result: FeedResult): ProfileUiState {
+    val profile = result.profile.value
+    val resolved = result.page
+    if (profile.visibility != Visibility.PUBLIC || resolved == null) {
+      return ProfileUiState(tab, FeedPhase.DENIED, profile, sources = listOf(result.profile.provenance))
+    }
+    val page = resolved.value
+    val seen = items.mapTo(mutableSetOf()) { it.code }
+    val added = page.items.filter { seen.add(it.code) }
+    val used = if (cursor == null) visited else visited + cursor
+    val cycle = page.endCursor in used
+    val next = when {
+      cycle || page.continuation == Continuation.UNKNOWN -> FeedPhase.INCOMPLETE
+      page.continuation == Continuation.END -> FeedPhase.EXHAUSTED
+      added.isEmpty() || page.partial || used.size >= 5 -> FeedPhase.PAUSED
+      else -> FeedPhase.READY
+    }
+    return ProfileUiState(tab, next, profile, items + added, page.endCursor.takeUnless { cycle }, used,
+      listOf(result.profile.provenance) + sources.drop(1) + resolved.provenance, incomplete || page.partial || cycle)
+  }
+
+  fun failed(error: UpstreamException): ProfileUiState {
+    if (error.code in setOf(UpstreamErrorCode.NOT_FOUND, UpstreamErrorCode.DENIED, UpstreamErrorCode.LOGIN_REQUIRED,
+        UpstreamErrorCode.UNKNOWN_OWNER)) return ProfileUiState(tab, FeedPhase.DENIED, failure = error)
+    return copy(phase = if (error.code.retryable) FeedPhase.RETRYABLE else FeedPhase.INCOMPLETE, failure = error)
+  }
+}
 
 class ProfileViewModel(
   private val repo: AnonyRepository,
   val username: String,
+  initialTab: TabName,
 ) : ViewModel() {
-  var state by mutableStateOf(ProfileUiState())
+  var state by mutableStateOf(ProfileUiState(initialTab))
     private set
+  private var job: Job? = null
+  private var generation = 0
+  private val visitEpoch = repo.history.generation
+  private var recorded = false
 
-  private var loadJob: Job? = null
-  private var moreJob: Job? = null
-  private var seq = 0
-
-  init {
-    load(TabName.POSTS)
-  }
+  init { load(initialTab, false) }
 
   fun selectTab(tab: TabName) {
-    if (tab == state.tab && state.profile != null) return
-    load(tab)
+    if (tab != state.tab) load(tab, false)
   }
 
-  fun retry() = load(state.tab)
-
-  fun load(tab: TabName) {
-    val mySeq = ++seq
-    loadJob?.cancel()
-    moreJob?.cancel()
-    state =
-      state.copy(
-        tab = tab,
-        loadingInitial = state.profile == null,
-        loadingTab = state.profile != null,
-        loadingMore = false,
-        loadMoreFailed = false,
-        error = null,
-      )
-    loadJob =
-      viewModelScope.launch {
-        try {
-          if (tab == TabName.POSTS && repo.cachedNegative(username) != null) {
-            if (mySeq == seq) {
-              state = state.copy(loadingInitial = false, loadingTab = false, error = repo.cachedNegative(username))
-            }
-            return@launch
-          }
-          val resolved: ResolvedProfile = repo.resolveProfile(username)
-          val page: ResolvedPage = repo.pageForTab(username, resolved.data, tab, after = null)
-          if (mySeq != seq) return@launch
-          val stale =
-            System.currentTimeMillis() - resolved.fetchedAt >= TtlMs.PROFILE ||
-              System.currentTimeMillis() - page.fetchedAt >= TtlMs.PAGE
-          state =
-            state.copy(
-              profile = resolved.data.profile,
-              items = page.page.items,
-              endCursor = page.page.endCursor,
-              hasNext = page.page.hasNextPage,
-              partial = page.page.partial,
-              sourceIsCache = resolved.servedFromCache || page.servedFromCache,
-              stale = stale,
-              loadingInitial = false,
-              loadingTab = false,
-              error = null,
-            )
-          repo.touchRecent(username)
-        } catch (e: CancellationException) {
-          throw e
-        } catch (e: Exception) {
-          if (mySeq != seq) return@launch
-          val msg =
-            when (e) {
-              is UpstreamException -> e.message ?: "Could not load this profile."
-              is QueueFullException -> e.message ?: "Busy. Try again shortly."
-              else -> "Could not load this profile."
-            }
-          state = state.copy(loadingInitial = false, loadingTab = false, error = msg)
-        }
-      }
+  fun refresh() = load(state.tab, true)
+  fun revalidateIfExpired(): Boolean {
+    val stamp = state.sources.firstOrNull() ?: return false
+    if (!repo.expired(stamp)) return false
+    state = ProfileUiState(state.tab)
+    request(false)
+    return true
   }
-
-  fun loadMore() {
-    val s = state
-    if (s.endCursor == null || !s.hasNext || s.loadingMore || s.loadingInitial || s.loadingTab) return
-    val profile = s.profile ?: return
-    val mySeq = seq
-    val cursor = s.endCursor
-    val tab = s.tab
-    state = s.copy(loadingMore = true, loadMoreFailed = false)
-    moreJob =
-      viewModelScope.launch {
-        try {
-          val page = repo.pageForTab(username, ProfileCacheDataShim(profile, s.items), tab, after = cursor)
-          if (mySeq != seq) return@launch
-          val seen = state.items.map { it.code }.toSet()
-          val fresh = page.page.items.filter { it.code !in seen }
-          if (fresh.isEmpty() && page.page.items.isNotEmpty() && page.page.endCursor == cursor) {
-            state = state.copy(loadingMore = false, hasNext = false)
-            return@launch
-          }
-          state =
-            state.copy(
-              items = state.items + fresh,
-              endCursor = page.page.endCursor,
-              hasNext = page.page.hasNextPage,
-              partial = page.page.partial,
-              loadingMore = false,
-            )
-        } catch (e: CancellationException) {
-          throw e
-        } catch (_: Exception) {
-          if (mySeq != seq) return@launch
-          state = state.copy(loadingMore = false, loadMoreFailed = true, partial = true)
-        }
-      }
-  }
-
-  companion object {
-    fun factory(repo: AnonyRepository, username: String): ViewModelProvider.Factory =
-      object : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = ProfileViewModel(repo, username) as T
-      }
-  }
-}
-
-// loadMore only needs profile ids from ProfileCacheData; items are ignored by pageForTab except reels fallback.
-private fun ProfileCacheDataShim(profile: ProfileDTO, items: List<MediaSummary>) =
-  com.anonyview.app.data.ProfileCacheData(profile, com.anonyview.app.domain.PageDTO(items, null, false, partial = false))
-
-data class PostUiState(
-  val loading: Boolean = true,
-  val post: MediaDetailDTO? = null,
-  val error: String? = null,
-)
-
-class PostViewModel(
-  private val repo: AnonyRepository,
-  private val code: String,
-) : ViewModel() {
-  var state by mutableStateOf(PostUiState())
-    private set
-
-  init {
-    load()
-  }
-
   fun retry() {
-    state = PostUiState(loading = true)
-    load()
+    if (state.phase != FeedPhase.RETRYABLE) return
+    if (state.cursor == null) load(state.tab, false) else loadMore(manual = true)
   }
 
-  private fun load() {
-    viewModelScope.launch {
-      try {
-        val post = repo.postDetail(code)
-        state = PostUiState(loading = false, post = post)
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        val msg =
-          when (e) {
-            is UpstreamException -> e.message ?: "Could not load this post."
-            is QueueFullException -> e.message ?: "Busy. Try again shortly."
-            else -> "Could not load this post."
-          }
-        state = PostUiState(loading = false, error = msg)
-      }
+  private fun load(tab: TabName, refresh: Boolean) {
+    val profile = state.profile.takeUnless { refresh }
+    state = ProfileUiState(tab, profile = profile)
+    request(refresh)
+  }
+
+  fun loadMore(manual: Boolean = false) {
+    if (state.cursor == null || state.profile == null) return
+    if (state.phase != FeedPhase.READY && !(manual && state.phase in listOf(FeedPhase.RETRYABLE, FeedPhase.PAUSED))) return
+    state = state.copy(phase = FeedPhase.APPENDING, failure = null)
+    request(false)
+  }
+
+  private fun request(refresh: Boolean) {
+    val requestId = ++generation
+    job?.cancel()
+    val before = state
+    job = viewModelScope.launch {
+      val updated = try {
+        val result = repo.feed(username, before.tab, before.profile?.owner, before.cursor, refresh)
+        before.accepted(result)
+      } catch (e: CancellationException) { throw e }
+      catch (e: UpstreamException) { before.failed(e) }
+      catch (_: Exception) { before.failed(UpstreamException(UpstreamErrorCode.BAD_RESPONSE)) }
+      if (generation == requestId) state = updated
     }
   }
 
-  companion object {
-    fun factory(repo: AnonyRepository, code: String): ViewModelProvider.Factory =
-      object : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = PostViewModel(repo, code) as T
-      }
-  }
-}
-
-class StoryViewModel(
-  private val repo: AnonyRepository,
-  private val target: StoryTarget,
-) : ViewModel() {
-  var result by mutableStateOf<StoryResultDTO?>(null)
-    private set
-  var loading by mutableStateOf(true)
-    private set
-
-  init {
-    viewModelScope.launch {
-      try {
-        result =
-          when (target) {
-            is StoryTarget.UserStory -> repo.story(target.username)
-            is StoryTarget.Highlight -> repo.highlightItems(target.id)
-          }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (_: Exception) {
-        result = StoryResultDTO.Unavailable("Story items need Instagram login in the anonymous viewer.")
-      } finally {
-        loading = false
-      }
+  suspend fun visible() {
+    if (!recorded && state.profile?.visibility == Visibility.PUBLIC) {
+      repo.history.visit(username, visitEpoch)
+      recorded = true
     }
-  }
-
-  companion object {
-    fun factory(repo: AnonyRepository, target: StoryTarget): ViewModelProvider.Factory =
-      object : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = StoryViewModel(repo, target) as T
-      }
-  }
-}
-
-class SearchViewModel(private val repo: AnonyRepository) : ViewModel() {
-  var recents by mutableStateOf<List<String>>(emptyList())
-    private set
-
-  init {
-    refresh()
-  }
-
-  fun refresh() {
-    recents = repo.recents()
-  }
-
-  fun clearRecents() {
-    repo.clearRecents()
-    recents = emptyList()
-  }
-
-  companion object {
-    fun factory(repo: AnonyRepository): ViewModelProvider.Factory =
-      object : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = SearchViewModel(repo) as T
-      }
   }
 }

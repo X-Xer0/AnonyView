@@ -1,179 +1,113 @@
 package com.anonyview.app.data
 
-import com.anonyview.app.domain.HighlightDTO
-import com.anonyview.app.domain.MediaDetailDTO
-import com.anonyview.app.domain.MediaItemDTO
-import com.anonyview.app.domain.MediaKind
-import com.anonyview.app.domain.MediaSummary
-import com.anonyview.app.domain.PageDTO
-import com.anonyview.app.domain.ProfileDTO
-import com.anonyview.app.domain.StoryItemDTO
+import com.anonyview.app.domain.*
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
-/** Manual DTO <-> JSON mapping for the disk cache (org.json, no serialization lib). */
-
-private fun JSONObject.putLong(key: String, v: Long?) {
-  if (v == null) put(key, JSONObject.NULL) else put(key, v)
+// Cache v3 is closed over complete records. Failed validation is always a miss.
+private fun JSONObject.string(key: String): String = (opt(key) as? String) ?: error("string")
+private fun JSONObject.flag(key: String): Boolean = (opt(key) as? Boolean) ?: error("flag")
+private fun JSONObject.url(key: String, optional: Boolean = true) =
+  string(key).also { require((optional && it.isEmpty()) || validMediaUrl(it)) }
+private fun JSONObject.id(key: String, min: Int = 1) = decimalId(string(key), min) ?: error("identifier")
+private fun JSONObject.count(key: String, max: Long = MAX_EXACT): Long? {
+  require(has(key))
+  if (isNull(key)) return null
+  val v = opt(key)
+  require(v is Int || v is Long)
+  return (v as Number).toLong().also { require(it in 0..max) }
 }
-
-private fun JSONObject?.long(key: String): Long? {
-  if (this == null || !has(key) || isNull(key)) return null
-  return optLong(key).takeIf { has(key) }
+private fun JSONObject.date() = count("takenAt", LAST_DATE)?.also { require(it >= FIRST_DATE) }
+private fun JSONObject.putNullable(key: String, value: Any?) = put(key, value ?: JSONObject.NULL)
+private fun <T> JSONObject.array(field: String, limit: Int, convert: (JSONObject) -> T): List<T> {
+  val array = getJSONArray(field)
+  require(array.length() <= limit)
+  return List(array.length()) { convert(array.getJSONObject(it)) }
 }
+private fun <T> List<T>.encoded(encode: (T) -> JSONObject) = JSONArray().also { out -> forEach { out.put(encode(it)) } }
 
-private fun JSONObject?.intOrNull(key: String): Int? {
-  if (this == null || !has(key) || isNull(key)) return null
-  return optInt(key)
-}
+internal inline fun <T> decode(read: () -> T): T? =
+  try { read() }
+  catch (_: IllegalArgumentException) { null }
+  catch (_: IllegalStateException) { null }
+  catch (_: JSONException) { null }
+  catch (_: InputError) { null }
 
-private fun JSONObject?.s(key: String): String = this?.optString(key, "") ?: ""
+fun ProfileDTO.toJson(): JSONObject = JSONObject()
+  .put("username", username).put("fullName", fullName).put("biography", biography).put("profilePicUrl", profilePicUrl)
+  .putNullable("followers", followers).putNullable("following", following).putNullable("mediaCount", mediaCount)
+  .put("visibility", visibility.name).put("isVerified", isVerified).putNullable("latestStory", latestStory)
+  .put("highlightsPartial", highlightsPartial).put("pageId", pageId).put("userId", userId)
+  .put("highlights", highlights.encoded { JSONObject().put("id", it.id).put("title", it.title).put("coverUrl", it.coverUrl) })
 
-fun ProfileDTO.toJson(): JSONObject {
-  val o = JSONObject()
-  o.put("username", username)
-  o.put("fullName", fullName)
-  o.put("biography", biography)
-  o.put("profilePicUrl", profilePicUrl)
-  o.putLong("followers", followers)
-  o.putLong("following", following)
-  o.putLong("mediaCount", mediaCount)
-  o.put("isPrivate", isPrivate)
-  o.put("isVerified", isVerified)
-  o.put("hasStory", hasStory)
-  val hl = JSONArray()
-  highlights.forEach {
-    hl.put(JSONObject().apply { put("id", it.id); put("title", it.title); put("coverUrl", it.coverUrl) })
+fun profileFromJson(o: JSONObject, username: String, now: Long): ProfileDTO? = decode {
+  require(o.string("username") == username && assertValidUsername(username) == username)
+  val visibility = Visibility.valueOf(o.string("visibility"))
+  require(visibility != Visibility.UNKNOWN)
+  val latest = o.count("latestStory", LAST_DATE)
+  val highlights = o.array("highlights", 100) {
+    HighlightDTO(it.id("id", 5), it.string("title"), it.url("coverUrl"))
   }
-  o.put("highlights", hl)
-  o.put("pageId", pageId)
-  o.put("userId", userId)
-  return o
+  require(highlights.distinctBy { it.id }.size == highlights.size)
+  require(visibility == Visibility.PUBLIC || highlights.isEmpty())
+  ProfileDTO(username, o.string("fullName"), o.string("biography"), o.url("profilePicUrl"),
+    o.count("followers"), o.count("following"), o.count("mediaCount"), visibility, o.flag("isVerified"),
+    storyHint(visibility, latest, now), highlights, o.id("pageId"), o.id("userId"), o.flag("highlightsPartial"), latest)
 }
 
-fun profileFromJson(o: JSONObject?): ProfileDTO? {
-  if (o == null) return null
-  val highlights = mutableListOf<HighlightDTO>()
-  val arr = o.optJSONArray("highlights")
-  if (arr != null) {
-    for (i in 0 until arr.length()) {
-      val h = arr.optJSONObject(i) ?: continue
-      highlights.add(HighlightDTO(h.s("id"), h.s("title"), h.s("coverUrl")))
-    }
+fun PageDTO.toJson(): JSONObject = JSONObject()
+  .putNullable("cursor", endCursor).put("continuation", continuation.name).put("partial", partial)
+  .put("items", items.encoded {
+    JSONObject().put("code", it.code).put("kind", it.kind.name).put("thumbnailUrl", it.thumbnailUrl)
+      .putNullable("takenAt", it.takenAt).putNullable("likeCount", it.likeCount).putNullable("commentCount", it.commentCount)
+      .putNullable("carouselCount", it.carouselCount)
+  })
+
+fun pageFromJson(o: JSONObject): PageDTO? = decode {
+  require(!o.flag("partial") && o.has("cursor"))
+  val items = o.array("items", 100) {
+    val kind = MediaKind.valueOf(it.string("kind"))
+    val code = parseCode(it.string("code"))
+    MediaSummary(code, kind, it.url("thumbnailUrl", false), permalink(kind, code), it.date(),
+      it.count("likeCount"), it.count("commentCount"), it.count("carouselCount"))
   }
-  return ProfileDTO(
-    username = o.s("username"),
-    fullName = o.s("fullName"),
-    biography = o.s("biography"),
-    profilePicUrl = o.s("profilePicUrl"),
-    followers = o.long("followers"),
-    following = o.long("following"),
-    mediaCount = o.long("mediaCount"),
-    isPrivate = o.optBoolean("isPrivate"),
-    isVerified = o.optBoolean("isVerified"),
-    hasStory = o.optBoolean("hasStory"),
-    highlights = highlights,
-    pageId = o.s("pageId"),
-    userId = o.s("userId"),
-  )
+  require(items.distinctBy { it.code }.size == items.size)
+  val cursor = if (o.isNull("cursor")) null else o.string("cursor").also { require(validCursor(it)) }
+  PageDTO(items, cursor, Continuation.valueOf(o.string("continuation")), false)
 }
 
-fun MediaSummary.toJson(): JSONObject {
-  val o = JSONObject()
-  o.put("code", code)
-  o.put("kind", kind.name)
-  o.put("thumbnailUrl", thumbnailUrl)
-  o.put("permalink", permalink)
-  o.putLong("takenAt", takenAt)
-  o.putLong("likeCount", likeCount)
-  o.putLong("commentCount", commentCount)
-  o.putLong("carouselCount", carouselCount)
-  return o
-}
+private fun JSONObject.type() = string("type").also { require(it == "image" || it == "video") }
+private fun JSONObject.dimension(field: String) = count(field, 16384)?.toInt()?.also { require(it > 0) }
 
-fun mediaSummaryFromJson(o: JSONObject?): MediaSummary? {
-  if (o == null) return null
-  val kind = runCatching { MediaKind.valueOf(o.s("kind")) }.getOrDefault(MediaKind.IMAGE)
-  return MediaSummary(o.s("code"), kind, o.s("thumbnailUrl"), o.s("permalink"), o.long("takenAt"), o.long("likeCount"), o.long("commentCount"), o.long("carouselCount"))
-}
+fun MediaDetailDTO.toJson(): JSONObject = JSONObject()
+  .put("code", code).put("kind", kind.name).put("caption", caption).putNullable("ownerId", ownerId)
+  .putNullable("takenAt", takenAt).putNullable("likeCount", likeCount).putNullable("commentCount", commentCount)
+  .put("partial", partial).put("items", items.encoded {
+    JSONObject().put("type", it.type).put("url", it.url).put("poster", it.poster)
+      .putNullable("width", it.width).putNullable("height", it.height)
+  })
 
-fun PageDTO.toJson(): JSONObject {
-  val o = JSONObject()
-  val arr = JSONArray()
-  items.forEach { arr.put(it.toJson()) }
-  o.put("items", arr)
-  o.put("endCursor", endCursor ?: JSONObject.NULL)
-  o.put("hasNextPage", hasNextPage)
-  o.put("partial", partial)
-  return o
-}
-
-fun pageFromJson(o: JSONObject?): PageDTO? {
-  if (o == null) return null
-  val items = mutableListOf<MediaSummary>()
-  val arr = o.optJSONArray("items")
-  if (arr != null) {
-    for (i in 0 until arr.length()) mediaSummaryFromJson(arr.optJSONObject(i))?.let { items.add(it) }
+fun mediaDetailFromJson(o: JSONObject, code: String): MediaDetailDTO? = decode {
+  require(!o.flag("partial") && parseCode(o.string("code")) == code && o.has("ownerId"))
+  val items = o.array("items", 50) {
+    MediaItemDTO(it.type(), it.url("url", false), it.dimension("width"), it.dimension("height"), it.url("poster"))
   }
-  val cursor = if (o.has("endCursor") && !o.isNull("endCursor")) o.optString("endCursor") else null
-  return PageDTO(items, cursor, o.optBoolean("hasNextPage"), o.optBoolean("partial"))
+  require(items.isNotEmpty())
+  val owner = if (o.isNull("ownerId")) null else o.id("ownerId")
+  MediaDetailDTO(code, MediaKind.valueOf(o.string("kind")), o.string("caption"), o.count("likeCount"),
+    o.count("commentCount"), o.date(), items, ownerId = owner)
 }
 
-fun MediaItemDTO.toJson(): JSONObject =
-  JSONObject().apply {
-    put("type", type)
-    put("url", url)
-    put("width", width ?: JSONObject.NULL)
-    put("height", height ?: JSONObject.NULL)
-  }
+fun StoryCollection.toJson(): JSONObject = JSONObject().put("status", status.name).put("partial", partial)
+  .put("items", items.encoded {
+    JSONObject().put("type", it.type).put("url", it.url).put("poster", it.poster).putNullable("takenAt", it.takenAt)
+  })
 
-fun MediaDetailDTO.toJson(): JSONObject {
-  val o = JSONObject()
-  o.put("code", code)
-  o.put("kind", kind.name)
-  o.put("caption", caption)
-  o.putLong("likeCount", likeCount)
-  o.putLong("commentCount", commentCount)
-  o.putLong("takenAt", takenAt)
-  val arr = JSONArray()
-  items.forEach { arr.put(it.toJson()) }
-  o.put("items", arr)
-  return o
-}
-
-fun mediaDetailFromJson(o: JSONObject?): MediaDetailDTO? {
-  if (o == null) return null
-  val kind = runCatching { MediaKind.valueOf(o.s("kind")) }.getOrDefault(MediaKind.IMAGE)
-  val items = mutableListOf<MediaItemDTO>()
-  val arr = o.optJSONArray("items")
-  if (arr != null) {
-    for (i in 0 until arr.length()) {
-      val it = arr.optJSONObject(i) ?: continue
-      items.add(MediaItemDTO(it.s("type"), it.s("url"), it.intOrNull("width"), it.intOrNull("height")))
-    }
-  }
-  return MediaDetailDTO(o.s("code"), kind, o.s("caption"), o.long("likeCount"), o.long("commentCount"), o.long("takenAt"), items)
-}
-
-fun StoryItemDTO.toJson(): JSONObject =
-  JSONObject().apply {
-    put("type", type)
-    put("url", url)
-    putLong("takenAt", takenAt)
-  }
-
-fun storyItemsToJson(items: List<StoryItemDTO>): JSONArray {
-  val arr = JSONArray()
-  items.forEach { arr.put(it.toJson()) }
-  return arr
-}
-
-fun storyItemsFromJson(arr: JSONArray?): List<StoryItemDTO> {
-  if (arr == null) return emptyList()
-  val out = mutableListOf<StoryItemDTO>()
-  for (i in 0 until arr.length()) {
-    val o = arr.optJSONObject(i) ?: continue
-    out.add(StoryItemDTO(o.s("type"), o.s("url"), o.long("takenAt")))
-  }
-  return out
+fun storiesFromJson(o: JSONObject): StoryCollection? = decode {
+  require(!o.flag("partial"))
+  val items = o.array("items", 100) { StoryItemDTO(it.type(), it.url("url", false), it.date(), it.url("poster")) }
+  val status = Availability.valueOf(o.string("status"))
+  require(status == if (items.isEmpty()) Availability.EMPTY else Availability.AVAILABLE)
+  StoryCollection(status, items)
 }

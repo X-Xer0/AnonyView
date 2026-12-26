@@ -1,4 +1,4 @@
-import { Component, StrictMode, type ErrorInfo, type ReactNode } from "react";
+import { Component, StrictMode, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import "./styles.css";
@@ -8,8 +8,8 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean
   static getDerivedStateFromError(): { failed: boolean } {
     return { failed: true };
   }
-  override componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error("[ui] render failed", error.message, info.componentStack);
+  override componentDidCatch(): void {
+    console.error("[ui] render failed");
   }
   override render(): ReactNode {
     if (this.state.failed) {

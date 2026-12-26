@@ -1,422 +1,210 @@
 package com.anonyview.app.data
 
-import com.anonyview.app.domain.extractPageData
-import com.anonyview.app.domain.mergeUserBlocks
-import com.anonyview.app.domain.timelineConnection
-import com.anonyview.app.domain.toPage
-import okhttp3.FormBody
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
+import com.anonyview.app.domain.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.json.JSONException
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
-import java.util.concurrent.TimeUnit
+import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
 
-enum class UpstreamErrorCode { NOT_FOUND, RATE_LIMITED, LOGIN_REQUIRED, BAD_RESPONSE }
+private const val BROWSER =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+private const val HOST = "https://www.instagram.com"
+private const val HTML_CAP = 25L * 1024 * 1024
+private const val JSON_CAP = 10L * 1024 * 1024
+private const val TOKEN_TTL = 600_000L
 
-class UpstreamException(
-  val code: UpstreamErrorCode,
-  message: String,
-  val retryAfterMs: Long? = null,
-) : Exception(message)
+/** Only the anonymous CSRF cookie, for this exact HTTPS origin and path. */
+internal fun anonymousCookie(headers: Headers, origin: HttpUrl, now: Long): Cookie? {
+  if (origin.host != "www.instagram.com") return null
+  return Cookie.parseAll(origin, headers)
+    .lastOrNull { it.name == "csrftoken" }
+    ?.takeIf { it.value.matches(Regex("[A-Za-z0-9_-]{1,256}")) && it.expiresAt > now && it.path == "/" }
+}
 
-/**
- * Port of infra/instagram.ts: logged-out page fetches, GraphQL doc_id
- * pagination, anonymous web tokens, mobile reels_media.
- * All calls are paced through [RateGate]; bodies are size-capped; redirects
- * are followed only within instagram.com.
- */
+internal fun redirect(base: HttpUrl, location: String?): HttpUrl {
+  val invalid = UpstreamException(UpstreamErrorCode.BAD_RESPONSE)
+  val uri = try { URI(base.toString()).resolve(location?.takeIf { it.isNotBlank() } ?: throw invalid) }
+    catch (_: IllegalArgumentException) { throw invalid }
+  if (uri.scheme != "https" || uri.host !in setOf("www.instagram.com", "instagram.com") ||
+    uri.port !in listOf(-1, 443) || uri.rawUserInfo != null || uri.rawFragment != null) throw invalid
+  if (uri.path.startsWith("/accounts/login")) throw UpstreamException(UpstreamErrorCode.LOGIN_REQUIRED)
+  return uri.toString().toHttpUrl()
+}
+
+internal fun payloadError(payload: JSONObject): UpstreamErrorCode? {
+  val errors = payload.optJSONArray("errors")
+  if (payload.has("errors") && errors == null) return UpstreamErrorCode.BAD_RESPONSE
+  val failures = if (errors != null && errors.length() > 0) {
+    (0 until minOf(100, errors.length())).mapNotNull { errors.optJSONObject(it) }
+  } else if (payload.opt("status") == "fail" || payload.has("error")) listOf(payload)
+  else return null
+  val codes = failures.flatMap {
+    listOf(it.opt("code"), it.optJSONObject("extensions")?.opt("code"), it.opt("error_type"), it.opt("message"))
+      .mapNotNull { code -> code?.toString()?.trim()?.lowercase() }
+  }
+  return when {
+    codes.any { it in setOf("login_required", "unauthenticated", "401") } -> UpstreamErrorCode.LOGIN_REQUIRED
+    codes.any { it in setOf("forbidden", "permission_denied", "403") } -> UpstreamErrorCode.DENIED
+    codes.any { it in setOf("429", "rate_limited", "rate_limit_exceeded", "throttled", "too many requests") } -> UpstreamErrorCode.RATE_LIMITED
+    else -> UpstreamErrorCode.BAD_RESPONSE
+  }
+}
+
+/** Logged-out query contract v1. Stop using a missing operation for this app session. */
+internal enum class QueryV1(val docId: String, val connection: String) {
+  POSTS("28904005159232689", "polaris_ordered_timeline_connection"),
+  REELS("7845543455542541", "xdt_api__v1__clips__user__connection_v2")
+}
+
 class InstagramClient(
-  private val gate: RateGate,
-  private val okHttp: OkHttpClient = defaultClient(),
+  private val gate: RateGate<Reply>,
+  private val transport: Transport,
+  private val now: () -> Long = System::currentTimeMillis,
 ) {
-  companion object {
-    const val HOST = "https://www.instagram.com"
-    private const val USER_AGENT =
-      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
-    private const val EMPTY_COOKIES = "sessionid=; mid=; ig_pr=1; ig_vw=1920; csrftoken=; s_network=; ds_user_id="
-    private const val HTML_CAP = 25 * 1024 * 1024
-    private const val JSON_CAP = 10 * 1024 * 1024
-    // doc_id constants recorded from the maintained Instaloader 4.16.1 source (Phase 0 spike).
-    private const val DOC_POSTS_LOGGED_OUT = "28904005159232689"
-    private const val DOC_REELS_TAB = "7845543455542541"
+  private val disabled = ConcurrentHashMap.newKeySet<QueryV1>()
+  private class Tokens(val csrf: Cookie, val lsd: String?, val issued: Long)
+  @Volatile private var tokens: Tokens? = null
+  private val bootstrap = Mutex()
 
-    fun defaultClient(): OkHttpClient =
-      OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(45, TimeUnit.SECONDS)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .build()
-  }
-
-  private fun readCapped(res: Response, label: String, capBytes: Int): String {
-    val body = res.body ?: return ""
-    return body.source().use { source ->
-      val out = ByteArrayOutputStream()
-      val buf = ByteArray(8192)
-      var total = 0
-      while (true) {
-        val read = source.read(buf)
-        if (read == -1) break
-        total += read
-        if (total > capBytes) {
-          throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "$label response exceeded the size limit.")
-        }
-        out.write(buf, 0, read)
-      }
-      out.toString("UTF-8")
-    }
-  }
-
-  private fun retryAfterMs(res: Response): Long? {
-    val raw = res.header("Retry-After") ?: return null
-    val secs = raw.toLongOrNull()
-    if (secs != null && secs >= 0) return minOf(secs * 1000, 120_000L)
-    val whenMs = runCatching { java.util.Date(raw).time }.getOrNull() ?: return null
-    return maxOf(0L, minOf(whenMs - System.currentTimeMillis(), 120_000L))
-  }
-
-  private fun assertOk(res: Response, label: String) {
-    if (res.code == 429) {
-      throw UpstreamException(UpstreamErrorCode.RATE_LIMITED, "Instagram rate-limited this address.", retryAfterMs(res))
-    }
-    if (!res.isSuccessful) {
-      throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "$label returned HTTP ${res.code}.")
-    }
-  }
-
-  private fun execute(request: Request, label: String): Response {
-    try {
-      return okHttp.newCall(request).execute()
-    } catch (e: Exception) {
-      throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "$label request failed: ${e.message}")
-    }
-  }
-
-  private fun jsonObject(res: Response, label: String): JSONObject {
-    val text = readCapped(res, label, JSON_CAP)
-    val json =
+  private suspend fun dispatch(key: String, request: Request, json: Boolean = false, redirects: Boolean = false): Reply =
+    gate.run(key) {
       try {
-        JSONObject(text)
-      } catch (_: Exception) {
-        throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "$label returned a non-object payload.")
-      }
-    return json
-  }
-
-  private fun isLoginLocation(location: String, base: String): Boolean =
-    try {
-      java.net.URL(java.net.URL(base), location).path.contains("/accounts/login")
-    } catch (_: Exception) {
-      location.contains("/accounts/login")
-    }
-
-  private fun fetchInstagramPage(initialPath: String): String {
-    var path = initialPath
-    for (hop in 0..3) {
-      val url = "$HOST/$path"
-      val request =
-        Request.Builder()
-          .url(url)
-          .header("User-Agent", USER_AGENT)
-          .header("Accept", "text/html")
-          .header("Accept-Language", "en-US,en;q=0.9")
-          .header("Sec-Fetch-Dest", "document")
-          .header("Sec-Fetch-Mode", "navigate")
-          .header("Sec-Fetch-Site", "none")
-          .header("Cookie", EMPTY_COOKIES)
-          .get()
-          .build()
-      val res = execute(request, "Instagram page")
-      res.use {
-        when {
-          res.code == 404 ->
-            throw UpstreamException(UpstreamErrorCode.NOT_FOUND, "Instagram returned 404 for that page.")
-          res.code == 429 ->
-            throw UpstreamException(
-              UpstreamErrorCode.RATE_LIMITED,
-              "Instagram rate-limited this address. Cached copies still work.",
-              retryAfterMs(res),
-            )
-          res.code in 300..399 -> {
-            val location = res.header("Location") ?: ""
-            if (location.isNotEmpty() && isLoginLocation(location, url)) {
-              throw UpstreamException(UpstreamErrorCode.LOGIN_REQUIRED, "Instagram requires login for that page.")
-            }
-            if (location.isEmpty() || hop == 3) {
-              throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Instagram redirected (${res.code}).")
-            }
-            val next =
-              try {
-                java.net.URL(java.net.URL(url), location)
-              } catch (_: Exception) {
-                throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Instagram redirected (${res.code}).")
-              }
-            if (next.host != "www.instagram.com" && next.host != "instagram.com") {
-              throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Instagram redirected (${res.code}) off-site.")
-            }
-            path = next.path.trimStart('/') + if (next.query != null) "?${next.query}" else ""
+        val reply = transport.fetch(request, if (json) JSON_CAP else HTML_CAP)
+        val wait = retryAfterMs(reply.headers["Retry-After"], now())
+        when (reply.status) {
+          200 -> {
+            if (reply.body.isBlank()) throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE)
+            if (json) payloadError(parseJson(reply.body))?.let { throw UpstreamException(it) }
           }
-          res.code != 200 -> assertOk(res, "Instagram page")
-          else -> return readCapped(res, "Instagram page", HTML_CAP)
+          301, 302, 303, 307, 308 -> {
+            redirect(request.url, reply.headers["Location"])
+            if (!redirects) throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE)
+          }
+          401 -> throw UpstreamException(UpstreamErrorCode.LOGIN_REQUIRED)
+          403 -> throw UpstreamException(UpstreamErrorCode.DENIED)
+          404, 410 -> throw UpstreamException(UpstreamErrorCode.NOT_FOUND)
+          429 -> throw UpstreamException(UpstreamErrorCode.RATE_LIMITED, wait)
+          in 500..599 -> throw UpstreamException(UpstreamErrorCode.UPSTREAM, wait)
+          else -> throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE)
         }
+        reply
+      } catch (e: UpstreamException) {
+        if (e.code in setOf(UpstreamErrorCode.RATE_LIMITED, UpstreamErrorCode.LOGIN_REQUIRED, UpstreamErrorCode.DENIED)) tokens = null
+        throw e
       }
     }
-    throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Instagram redirected too many times.")
-  }
 
-  private suspend fun fetchPageHtml(path: String): String = gate.run("page:$path") { fetchInstagramPage(path) }
+  private fun parseJson(body: String): JSONObject =
+    try { boundedObject(body) ?: throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE) }
+    catch (_: JSONException) { throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE) }
 
-  data class ProfileBundle(val user: JSONObject, val datas: List<JSONObject>)
-
-  suspend fun getProfileBundle(username: String): ProfileBundle {
-    val html = fetchPageHtml("$username/")
-    val datas = extractPageData(html)
-    if (datas.isEmpty()) {
-      throw UpstreamException(
-        UpstreamErrorCode.BAD_RESPONSE,
-        "That profile page contained no embedded data. It may require login or be a challenge page.",
-      )
-    }
-    val user = mergeUserBlocks(datas, username)
-    val returnedName = user.optString("username", "").lowercase()
-    fun idOk(v: Any?): Boolean = v is String && v.isNotEmpty()
-    if (!idOk(user.opt("pk")) && !idOk(user.opt("id"))) {
-      throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Profile \"$username\" was not in the page data. It may require login.")
-    }
-    if (returnedName.isEmpty()) {
-      throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Profile \"$username\" was not in the page data. It may require login.")
-    }
-    if (returnedName != username) {
-      throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "The profile page data was for a different account than requested.")
-    }
-    return ProfileBundle(user, datas)
-  }
-
-  suspend fun getPostData(code: String): List<JSONObject> {
-    // WHY: logged-out /p/ pages return a shell; /reel/ pages embed full media for every type.
-    val html = fetchPageHtml("reel/$code/")
-    val datas = extractPageData(html)
-    if (datas.isEmpty()) {
-      throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "That post page contained no embedded media data.")
-    }
-    return datas
-  }
-
-  fun firstPostsPage(bundle: ProfileBundle) = toPage(timelineConnection(bundle.datas, bundle.user))
-
-  // ---- anonymous web tokens (memory only, singleflight by lock, invalidated on 429) ----
-
-  private data class WebTokens(val csrftoken: String, val cookie: String, val lsd: String?, val fbDtsg: String?, val fetchedAt: Long)
-
-  private var tokensCache: WebTokens? = null
-
-  fun invalidateWebTokens() {
-    synchronized(this) { tokensCache = null }
-  }
-
-  private fun fetchWebTokens(): WebTokens {
-    var url = "$HOST/"
-    var res: Response? = null
-    for (hop in 0..3) {
-      val request =
-        Request.Builder().url(url).header("User-Agent", USER_AGENT).header("Accept", "text/html").get().build()
-      val r = execute(request, "Instagram home")
-      if (r.code in 300..399) {
-        val location = r.header("Location") ?: ""
-        r.close()
-        if (location.isEmpty() || hop == 3) throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Instagram home redirected unexpectedly.")
-        val next =
-          try {
-            java.net.URL(java.net.URL(url), location)
-          } catch (_: Exception) {
-            throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Instagram home redirected unexpectedly.")
+  private suspend fun html(path: String): Pair<HttpUrl, Reply> {
+    var url = "$HOST/$path".toHttpUrl()
+    repeat(4) {
+      val request = Request.Builder().url(url).header("User-Agent", BROWSER).header("Accept", "text/html")
+        .apply {
+          // Public document navigation is distinct from anonymous CSRF bootstrap.
+          if (path.isNotEmpty()) {
+            header("Accept-Language", "en-US,en;q=0.9")
+            header("Sec-Fetch-Dest", "document")
+            header("Sec-Fetch-Mode", "navigate")
+            header("Sec-Fetch-Site", "none")
+            header("Cookie", "ig_pr=1; ig_vw=1920")
           }
-        if (next.host != "www.instagram.com" && next.host != "instagram.com") {
-          throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Instagram home redirected off-site.")
-        }
-        url = next.toString()
-        continue
-      }
-      res = r
-      break
+        }.build()
+      val reply = dispatch("html:${path.isEmpty()}:$url", request, redirects = true)
+      if (reply.status == 200) return url to reply
+      url = redirect(url, reply.headers["Location"])
     }
-    val response = res ?: throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Instagram home request failed.")
-    response.use {
-      assertOk(response, "Instagram home")
-      val html = readCapped(response, "Instagram home", HTML_CAP)
-      val cookie =
-        response.headers.values("Set-Cookie").mapNotNull { it.substringBefore(';').takeIf { s -> s.isNotBlank() } }.joinToString("; ")
-      val csrf = Regex("""(?:^|;\s*)csrftoken=([^;]+)""").find(cookie)?.groupValues?.getOrNull(1) ?: ""
-      if (csrf.isEmpty() || cookie.isEmpty()) {
-        throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Instagram home did not issue a usable anonymous session.")
-      }
-      val lsd = Regex(""""LSD",\[\],\{[^}]*"token":"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
-      val dtsg = Regex(""""DTSGInitialData",\[\],\{[^}]*"token":"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
-      return WebTokens(csrf, cookie, lsd, dtsg, System.currentTimeMillis())
-    }
+    throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE)
   }
 
-  private fun webTokens(): WebTokens {
-    synchronized(this) {
-      val cached = tokensCache
-      if (cached != null && System.currentTimeMillis() - cached.fetchedAt < 10 * 60 * 1000) return cached
-      val fresh = fetchWebTokens()
-      tokensCache = fresh
-      return fresh
+  suspend fun profile(username: String): Pair<ProfileDTO, PageDTO> {
+    val data = extractPageData(html("$username/").second.body)
+    val user = mergeUserBlocks(data, username)
+    val profile = toProfile(user, now())
+    if (profile.username != username || profile.userId.isBlank() || profile.pageId.isBlank()) {
+      throw UpstreamException(UpstreamErrorCode.UNKNOWN_OWNER)
     }
+    val page = if (profile.visibility == Visibility.PUBLIC) toPage(timelineConnection(data, user)) else toPage(null)
+    return profile to page
   }
 
-  private suspend fun graphqlWebApi(docId: String, variables: JSONObject, referer: String): JSONObject =
-    gate.run("gql:$docId:$variables") {
-      val tokens = webTokens()
-      val body =
-        FormBody.Builder()
-          .add("variables", variables.toString())
-          .add("doc_id", docId)
-          .add("server_timestamps", "true")
-          .apply {
-            tokens.lsd?.let { add("lsd", it) }
-            tokens.fbDtsg?.let { add("fb_dtsg", it) }
-          }
-          .build()
-      val request =
-        Request.Builder()
-          .url("$HOST/api/graphql")
-          .header("User-Agent", USER_AGENT)
-          .header("Content-Type", "application/x-www-form-urlencoded")
-          .header("Cookie", tokens.cookie)
-          .header("X-CSRFToken", tokens.csrftoken)
-          .header("X-FB-LSD", tokens.lsd ?: "")
-          .header("Referer", referer)
-          .header("Sec-Fetch-Dest", "empty")
-          .header("Sec-Fetch-Mode", "cors")
-          .header("Sec-Fetch-Site", "same-origin")
-          .post(body)
-          .build()
-      val res = execute(request, "GraphQL")
-      res.use {
-        if (res.code in 300..399) throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "GraphQL redirected unexpectedly.")
-        assertOk(res, "GraphQL")
-        jsonObject(res, "GraphQL")
+  suspend fun post(code: String, expected: Owner?): MediaDetailDTO {
+    val data = extractPageData(html("reel/$code/").second.body)
+    val node = findMediaObject(data, code) ?: throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE)
+    val author = node.optJSONObject("user") ?: node.optJSONObject("owner")
+    if (author != null) {
+      if (author.has("is_private") && toProfile(author, now()).visibility != Visibility.PUBLIC) {
+        throw UpstreamException(UpstreamErrorCode.DENIED)
+      }
+      if (expected != null && ((author.has("username") && author.opt("username") != expected.username) ||
+          (author.has("pk") && decimalId(author.opt("pk")) != expected.userId))) {
+        throw UpstreamException(UpstreamErrorCode.UNKNOWN_OWNER)
       }
     }
-
-  private fun connectionAt(root: JSONObject, path: List<String>): JSONObject? {
-    var cur: Any? = root
-    for (k in path) {
-      cur = (cur as? JSONObject)?.opt(k) ?: return null
-    }
-    return cur as? JSONObject
+    val detail = toMediaDetail(node)
+    if (detail.code != code || detail.items.all { it.type == "missing" }) throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE)
+    return detail
   }
 
-  private fun graphqlErrorKind(payload: JSONObject): UpstreamException? {
-    val errors = payload.optJSONArray("errors") ?: return null
-    if (errors.length() == 0) return null
-    val text = (0 until errors.length()).joinToString(" ") { errors.opt(it)?.toString() ?: "" }.lowercase()
-    return if (Regex("rate|throttl|too many|try again later").containsMatchIn(text)) {
-      UpstreamException(UpstreamErrorCode.RATE_LIMITED, "Instagram rate-limited this address.")
+  private suspend fun webTokens(): Tokens = bootstrap.withLock {
+    tokens?.takeIf { now() - it.issued in 0 until TOKEN_TTL && now() < it.csrf.expiresAt }?.let { return it }
+    val (url, reply) = html("")
+    val csrf = anonymousCookie(reply.headers, url, now()) ?: throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE)
+    val lsd = Regex(""""LSD",\[\],\{[^}]*"token":"([A-Za-z0-9_-]{1,256})"""").find(reply.body)?.groupValues?.get(1)
+    Tokens(csrf, lsd, now()).also { tokens = it }
+  }
+
+  private suspend fun api(key: String, build: Request.Builder.(Tokens) -> Unit): JSONObject {
+    val token = webTokens()
+    val request = Request.Builder().header("Cookie", "csrftoken=${token.csrf.value}").apply { build(token) }.build()
+    return parseJson(dispatch(key, request, json = true).body)
+  }
+
+  suspend fun page(owner: Owner, tab: TabName, after: String?): PageDTO {
+    val query = when (tab) {
+      TabName.POSTS -> QueryV1.POSTS
+      TabName.REELS -> QueryV1.REELS
+      TabName.TAGGED -> throw UpstreamException(UpstreamErrorCode.UNSUPPORTED)
+    }
+    if (query in disabled) throw UpstreamException(UpstreamErrorCode.UNSUPPORTED)
+    val variables = JSONObject().put("first", 12)
+    if (query == QueryV1.POSTS) {
+      variables.put("id", owner.pageId).put("__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider", false)
     } else {
-      UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Instagram GraphQL returned errors (the query may have rotated).")
+      variables.put("data", JSONObject().put("page_size", 12).put("include_feed_video", true).put("target_user_id", owner.userId))
     }
+    if (after != null) variables.put("after", after)
+    val payload = api("v1:$query:$owner:$variables") { token ->
+      val form = FormBody.Builder().add("variables", variables.toString()).add("doc_id", query.docId).add("server_timestamps", "true")
+      token.lsd?.let { form.add("lsd", it); header("X-FB-LSD", it) }
+      url("$HOST/api/graphql").header("User-Agent", BROWSER).header("X-CSRFToken", token.csrf.value)
+        .header("Referer", "$HOST/${owner.username}/" + if (tab == TabName.REELS) "reels/" else "").post(form.build())
+    }
+    val data = payload.optJSONObject("data")
+    val wrapper = if (query == QueryV1.POSTS) data?.optJSONObject("node") else data
+    if (tab == TabName.POSTS && wrapper?.has("id") == true && decimalId(wrapper.opt("id")) != owner.pageId) {
+      throw UpstreamException(UpstreamErrorCode.UNKNOWN_OWNER)
+    }
+    val connection = wrapper?.optJSONObject(query.connection)
+    if (connection?.optJSONArray("edges") == null) {
+      if (wrapper != null && !wrapper.has(query.connection)) disabled.add(query)
+      throw UpstreamException(UpstreamErrorCode.UNSUPPORTED)
+    }
+    return toPage(connection)
   }
 
-  private suspend fun gqlPage(
-    docId: String,
-    variables: JSONObject,
-    referer: String,
-    path: List<String>,
-    missing: String,
-  ): com.anonyview.app.domain.PageDTO {
-    val payload = graphqlWebApi(docId, variables, referer)
-    val conn = connectionAt(payload, path) ?: throw (graphqlErrorKind(payload) ?: UpstreamException(UpstreamErrorCode.BAD_RESPONSE, missing))
-    return toPage(conn)
-  }
-
-  private fun assertNumericId(id: String, label: String) {
-    if (!Regex("""^\d{1,32}$""").matches(id)) {
-      throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Missing a valid numeric $label for pagination.")
-    }
-  }
-
-  suspend fun postsPage(pageId: String, username: String, after: String?) = run {
-    assertNumericId(pageId, "page id")
-    val variables = JSONObject().apply {
-      put("id", pageId)
-      put("first", 12)
-      put("__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider", false)
-      if (after != null) put("after", after)
-    }
-    gqlPage(DOC_POSTS_LOGGED_OUT, variables, "$HOST/$username/", listOf("data", "node", "polaris_ordered_timeline_connection"), "Logged-out posts pagination returned no timeline connection.")
-  }
-
-  suspend fun reelsPage(userId: String, username: String, after: String?) = run {
-    assertNumericId(userId, "user id")
-    val variables = JSONObject().apply {
-      put("data", JSONObject().apply {
-        put("page_size", 12)
-        put("include_feed_video", true)
-        put("target_user_id", userId)
-      })
-      put("first", 12)
-      if (after != null) put("after", after)
-    }
-    gqlPage(DOC_REELS_TAB, variables, "$HOST/$username/reels/", listOf("data", "xdt_api__v1__clips__user__connection_v2"), "Reels tab query returned no connection.")
-  }
-
-  private fun iphoneHeaders(): Map<String, String> =
-    mapOf(
-      "User-Agent" to
-        "Instagram 361.0.0.35.82 (iPad13,8; iOS 18_0; en_US; en-US; scale=2.00; 2048x2732; 674117118) AppleWebKit/420+",
-      "x-ads-opt-out" to "1",
-      "x-bloks-is-panorama-enabled" to "true",
-      "x-bloks-version-id" to "16b7bd25c6c06886d57c4d455265669345a2d96625385b8ee30026ac2dc5ed97",
-      "x-fb-client-ip" to "True",
-      "x-fb-connection-type" to "wifi",
-      "x-fb-http-engine" to "Liger",
-      "x-fb-server-cluster" to "True",
-      "x-fb" to "1",
-      "x-ig-abr-connection-speed-kbps" to "2",
-      "x-ig-app-id" to "124024574287414",
-      "x-ig-app-locale" to "en-US",
-      "x-ig-bandwidth-speed-kbps" to "0.000",
-      "x-ig-capabilities" to "36r/F/8=",
-      "x-ig-connection-speed" to "8192kbps",
-      "x-ig-connection-type" to "WiFi",
-      "x-ig-device-locale" to "en-US",
-      "x-ig-mapped-locale" to "en-US",
-      "x-ig-timezone-offset" to "0",
-      "x-ig-www-claim" to "0",
-      "x-pigeon-session-id" to java.util.UUID.randomUUID().toString(),
-      "x-pigeon-rawclienttime" to "${System.currentTimeMillis() / 1000.0}",
-      "x-tigon-is-retry" to "False",
-      "x-whatsapp" to "0",
-    )
-
-  suspend fun getReelsMedia(reelId: String): JSONObject {
-    if (!Regex("""^(highlight:)?\d{1,32}$""").matches(reelId)) {
-      throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Invalid reel id.")
-    }
-    return gate.run("reels-media:$reelId") {
-      val tokens = webTokens()
-      val request =
-        Request.Builder()
-          .url("$HOST/api/v1/feed/reels_media/?reel_ids=${java.net.URLEncoder.encode(reelId, "UTF-8")}")
-          .apply {
-            iphoneHeaders().forEach { (k, v) -> header(k, v) }
-            header("Cookie", tokens.cookie)
-          }
-          .get()
-          .build()
-      val res = execute(request, "Reels media")
-      res.use {
-        if (res.code in 300..399) throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Reels media redirected unexpectedly.")
-        assertOk(res, "Reels media")
-        jsonObject(res, "Reels media")
-      }
+  suspend fun stories(reelId: String): JSONObject {
+    require(decimalId(reelId.removePrefix("highlight:")) != null)
+    return api("stories:$reelId") {
+      url("$HOST/api/v1/feed/reels_media/".toHttpUrl().newBuilder().addQueryParameter("reel_ids", reelId).build())
+      header("User-Agent", "Instagram 361.0.0.35.82")
+      header("x-ig-app-id", "124024574287414")
     }
   }
 }

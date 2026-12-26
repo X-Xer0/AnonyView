@@ -1,3 +1,5 @@
+> Historical report from December 2026. For the current contract, see [architecture](architecture.md).
+
 # Audit fixes — 2026-12-16
 
 Four independent audit passes (security, backend logic, UI, tests/docs/hygiene),

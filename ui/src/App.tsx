@@ -1,357 +1,252 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { MediaSummary, ProfileDTO, TabName } from "../../shared/types";
-import { assertValidUsername, InputError, parseCode, parseInput, safeDecodeSegment } from "../../shared/input";
-import { api } from "./api";
+import { InputError, MAX_INPUT_LENGTH, parseInput } from "../../shared/input";
+import { hosted } from "./connection";
+import { ConnectionHelp } from "./components/Feedback";
 import { HistoryIcon, HomeIcon, ReelsIcon, SearchIcon, UserIcon } from "./components/Icons";
 import { PostModal } from "./components/PostModal";
-import { ProfileView, type StoryTarget } from "./components/ProfileView";
-import { ReelView } from "./components/ReelView";
-import { StoryViewer } from "./components/StoryViewer";
+import { ProfileView } from "./components/ProfileView";
+import { pathFor, profileRoute, readRoute, type Route } from "./routes";
+import { useRecent } from "./useRecent";
 
-type Route =
-  | { name: "home" }
-  | { name: "profile"; username: string; tab: TabName }
-  | { name: "post"; code: string; kind: "post" | "reel" }
-  | { name: "invalid" };
-
-function routeFromPath(pathname: string): Route {
-  const parts = pathname.split("/").filter((s) => s.length > 0);
-  const first = parts[0] ?? "";
-  try {
-    if (first === "u" && parts[1] !== undefined) {
-      const tab: TabName = parts[2] === "reels" ? "reels" : parts[2] === "tagged" ? "tagged" : "posts";
-      return { name: "profile", username: assertValidUsername(safeDecodeSegment(parts[1])), tab };
-    }
-    if ((first === "p" || first === "reel" || first === "reels") && parts[1] !== undefined) {
-      return { name: "post", code: parseCode(safeDecodeSegment(parts[1]), "post"), kind: first === "p" ? "post" : "reel" };
-    }
-  } catch (err) {
-    if (err instanceof InputError) return { name: "invalid" };
-    return { name: "invalid" };
-  }
-  if (pathname === "/" || pathname === "") return { name: "home" };
-  return first.length === 0 ? { name: "home" } : { name: "invalid" };
-}
-
-function pathFor(route: Route): string {
-  if (route.name === "profile") {
-    const user = encodeURIComponent(route.username);
-    return route.tab === "posts" ? `/u/${user}` : `/u/${user}/${route.tab}`;
-  }
-  if (route.name === "post") {
-    return route.kind === "reel" ? `/reel/${encodeURIComponent(route.code)}` : `/p/${encodeURIComponent(route.code)}`;
-  }
-  return "/";
-}
-
-interface PostOrigin {
-  username: string;
-  tab: TabName;
-  avatar: string;
-}
+const base = import.meta.env.BASE_URL;
+const current = () => readRoute(window.location, base);
+const isViewer = (route: Route) => route.name === "post" || (route.name === "profile" && route.viewer !== null);
 
 export function App() {
-  const [route, setRoute] = useState<Route>(() => routeFromPath(window.location.pathname));
+  const [route, setRoute] = useState<Route>(current);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState("");
-  const [recent, setRecent] = useState<string[]>([]);
-  const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
-  const [lastUsername, setLastUsername] = useState<string | null>(null);
-  const [postOrigin, setPostOrigin] = useState<PostOrigin | null>(null);
-  const [reelsState, setReelsState] = useState<{ items: MediaSummary[]; profile: ProfileDTO; startCode: string } | null>(null);
-  const [storyTarget, setStoryTarget] = useState<StoryTarget | null>(null);
-  const searchRefs = useRef<Record<string, HTMLInputElement | null>>({});
-  const toastSeq = useRef(0);
+  const [validation, setValidation] = useState("");
+  const [lastProfile, setLastProfile] = useState<string | null>(null);
+  const [refresh, setRefresh] = useState(0);
+  const [focus, setFocus] = useState<"search" | "recent" | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const recent = useRef<HTMLElement>(null);
+  const closing = useRef(false);
+  const { history, busy, error, visit, change } = useRecent();
 
-  const notify = useCallback((message: string) => {
-    toastSeq.current += 1;
-    setToast({ id: toastSeq.current, message });
-  }, []);
-
-  const navigate = useCallback((next: Route, opts?: { preserveScroll?: boolean }) => {
-    const target = pathFor(next);
-    if (target !== window.location.pathname) {
-      window.history.pushState({ aview: true }, "", target);
-    }
-    setRoute(next);
-    if (opts?.preserveScroll !== true) window.scrollTo({ top: 0 });
-  }, []);
+  const recordVisit = useCallback((username: string) => {
+    setLastProfile(username);
+    visit(username);
+  }, [visit]);
 
   useEffect(() => {
-    const onPop = (): void => setRoute(routeFromPath(window.location.pathname));
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, []);
-
-  // Transient overlays never outlive the route that spawned them.
-  useEffect(() => {
-    setReelsState(null);
-    setStoryTarget(null);
-  }, [route]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    api
-      .recent(controller.signal)
-      .then(setRecent)
-      .catch(() => undefined);
-    return () => controller.abort();
-  }, [route]);
-
-  useEffect(() => {
-    if (route.name === "profile") setLastUsername(route.username);
-  }, [route]);
-
-  useEffect(() => {
-    if (route.name === "profile") document.title = `@${route.username} · AnonyView`;
-    else if (route.name === "post") document.title = `${route.code} · AnonyView`;
-    else if (route.name === "invalid") document.title = "Bad link · AnonyView";
-    else document.title = "AnonyView — anonymous Instagram viewer";
-  }, [route]);
-
-  const overlayOpen = route.name === "post" || reelsState !== null || storyTarget !== null;
-  useEffect(() => {
-    document.body.style.overflow = overlayOpen ? "hidden" : "";
-    return () => {
-      document.body.style.overflow = "";
+    const read = () => {
+      closing.current = false;
+      setValidation("");
+      setRoute(current());
+      setSearchOpen(false);
     };
-  }, [overlayOpen]);
+    window.addEventListener("popstate", read);
+    window.addEventListener("hashchange", read);
+    return () => {
+      window.removeEventListener("popstate", read);
+      window.removeEventListener("hashchange", read);
+    };
+  }, []);
 
-  const submitSearch = (raw: string): void => {
-    let parsed: ReturnType<typeof parseInput>;
-    try {
-      parsed = parseInput(raw);
-    } catch (err) {
-      notify(err instanceof InputError ? err.message : "Could not parse that input.");
-      return;
+  useEffect(() => {
+    const title = route.name === "profile" ? "@" + route.username : route.name === "post" ? "Post"
+      : route.name === "invalid" ? "Invalid link" : route.name === "recent" ? "Recently viewed" : "Public profile viewer";
+    document.title = `${title} · AnonyView`;
+  }, [route]);
+
+  useEffect(() => {
+    if (focus === "search" && input.current) {
+      input.current.focus();
+      input.current.select();
+      setFocus(null);
     }
-    if (parsed.kind === "profile") {
-      setPostOrigin(null);
-      navigate({ name: "profile", username: parsed.username, tab: "posts" });
-    } else {
-      setPostOrigin(null);
-      navigate({ name: "post", code: parsed.code, kind: parsed.kind });
+    if (focus === "recent" && !busy && recent.current) {
+      recent.current.focus({ preventScroll: true });
+      recent.current.scrollIntoView({ block: "nearest" });
+      setFocus(null);
     }
-  };
+  }, [busy, focus, route]);
 
-  const openReelsTab = (): void => {
-    const username = route.name === "profile" ? route.username : lastUsername;
-    if (username === null) {
-      notify("Open a profile first, then Reels shows its reels tab.");
-      return;
+  function navigate(next: Route, replace = false) {
+    const hash = "#" + pathFor(next);
+    const target = base + hash;
+    const opened = isViewer(next) && (!replace || window.history.state?.opened === true);
+    if (replace) window.history.replaceState({ opened }, "", target);
+    else if (hash !== window.location.hash) window.history.pushState({ opened }, "", target);
+    setRoute(next);
+    setSearchOpen(false);
+    setValidation("");
+    setFocus(null);
+    if (!isViewer(next) && !isViewer(route) &&
+      !(route.name === "profile" && next.name === "profile" && route.username === next.username)) {
+      window.scrollTo({ top: 0 });
     }
-    navigate({ name: "profile", username, tab: "reels" });
-  };
+  }
 
-  const openLastProfile = (): void => {
-    const username = route.name === "profile" ? route.username : (recent[0] ?? lastUsername);
-    if (username === null || username === undefined) {
-      notify("No profile viewed yet. Search for one first.");
-      return;
-    }
-    navigate({ name: "profile", username, tab: "posts" });
-  };
-
-  const goRecent = (): void => {
-    if (route.name !== "home") navigate({ name: "home" });
-    window.requestAnimationFrame(() => {
-      document.getElementById("recent-section")?.scrollIntoView({ block: "start" });
-    });
-  };
-
-  const focusSearch = (): void => {
-    for (const id of ["rail-search", "top-search", "home-search"]) {
-      const el = searchRefs.current[id];
-      if (el !== undefined && el !== null && el.offsetParent !== null) {
-        el.focus();
-        el.select();
-        return;
-      }
-    }
-  };
-
-  const closePost = (): void => {
-    const state: unknown = window.history.state;
-    if (isRecord(state) && state["aview"] === true && window.history.length > 1) {
+  const closeViewer = useCallback(() => {
+    if (closing.current) return;
+    if (window.history.state?.opened === true && window.history.length > 1) {
+      closing.current = true;
       window.history.back();
-    } else if (postOrigin !== null) {
-      navigate({ name: "profile", username: postOrigin.username, tab: postOrigin.tab });
     } else {
-      navigate({ name: "home" });
+      const back = route.name === "profile" ? profileRoute(route.username, route.tab) : { name: "home" } as const;
+      window.history.replaceState(null, "", base + "#" + pathFor(back));
+      setRoute(back);
     }
-  };
+  }, [route]);
 
-  const searchForm = (id: string) => (
-    <form
-      className="searchbox"
-      role="search"
-      onSubmit={(e) => {
-        e.preventDefault();
-        submitSearch(search);
-      }}
-    >
-      <label className="sr-only" htmlFor={id}>
-        Instagram username or URL
-      </label>
-      <input
-        id={id}
-        ref={(el) => {
-          searchRefs.current[id] = el;
-        }}
-        value={search}
-        onChange={(e) => setSearch(e.target.value)}
-        placeholder="@username or profile URL"
-        autoComplete="off"
-        spellCheck={false}
-      />
-      <button type="submit" className="btn-primary">
-        View
-      </button>
-    </form>
-  );
+  function submitSearch() {
+    try {
+      const parsed = parseInput(search);
+      setSearch("");
+      setSearchOpen(false);
+      if (parsed.kind === "profile") {
+        if (route.name === "profile" && route.username === parsed.username) {
+          setValidation("");
+          setRefresh((n) => n + 1);
+        } else {
+          navigate(profileRoute(parsed.username));
+        }
+      } else navigate({ name: "post", code: parsed.code, kind: parsed.kind });
+    } catch (cause) {
+      if (search.includes("/") || search.length > 30) setSearch("");
+      setValidation(cause instanceof InputError ? cause.message : "Enter a username or an Instagram link.");
+      input.current?.focus();
+    }
+  }
 
-  const profileUsername =
-    route.name === "profile" ? route.username : route.name === "post" ? (postOrigin?.username ?? null) : null;
-  const underlyingTab: TabName = route.name === "profile" ? route.tab : (postOrigin?.tab ?? "posts");
+  const showHome = route.name === "home" || route.name === "recent";
+  function focusSearch() {
+    if (!showHome) setSearchOpen(true);
+    setFocus("search");
+  }
+  function shortcut(tab: "posts" | "reels") {
+    const username = (route.name === "profile" && lastProfile === route.username) ? lastProfile : history?.usernames[0];
+    if (username) navigate(profileRoute(username, tab));
+    else {
+      focusSearch();
+      setValidation("Open a profile first to use this shortcut.");
+    }
+  }
   const navItems = [
     { label: "Home", Icon: HomeIcon, active: route.name === "home", onClick: () => navigate({ name: "home" }) },
     { label: "Search", Icon: SearchIcon, active: false, onClick: focusSearch },
-    { label: "Reels", Icon: ReelsIcon, active: route.name === "profile" && route.tab === "reels", onClick: openReelsTab },
-    { label: "Recently viewed", Icon: HistoryIcon, active: false, onClick: goRecent },
-    {
-      label: "Profile",
-      Icon: UserIcon,
-      active: route.name === "profile" || route.name === "post",
-      onClick: openLastProfile,
-    },
+    { label: "Reels", Icon: ReelsIcon, active: route.name === "profile" && route.tab === "reels", onClick: () => shortcut("reels") },
+    { label: "Recently viewed", Icon: HistoryIcon, active: route.name === "recent", onClick: () => {
+      navigate({ name: "recent" });
+      setFocus("recent");
+    } },
+    { label: "Profile", Icon: UserIcon, active: route.name === "profile" && route.tab !== "reels", onClick: () => shortcut("posts") },
   ];
+  const searchForm = (
+    <>
+              <form className="searchbox" role="search" onKeyDown={(event) => { if (event.key === "Escape" && !showHome) setSearchOpen(false); }} onSubmit={(event) => { event.preventDefault(); submitSearch(); }}>
+                <label className="sr-only" htmlFor="home-search">Instagram username or URL</label>
+                <input id="home-search" ref={input} className="search-input" value={search}
+                  onChange={(event) => { setSearch(event.target.value); setValidation(""); }}
+                  maxLength={MAX_INPUT_LENGTH + 1} aria-invalid={!!validation} aria-describedby={validation ? "input-error" : undefined}
+                  placeholder="@username or Instagram link" autoComplete="off" autoCapitalize="none" spellCheck={false} />
+                <button type="submit" className="btn-primary">View</button>
+              </form>
+              {validation && <p id="input-error" role="alert">{validation}</p>}
+    </>
+  );
+  const logo = (
+    <button type="button" className="wordmark" onClick={() => navigate({ name: "home" })} aria-label="AnonyView home">
+      <svg width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" aria-hidden="true">
+        <path d="M3 9V6q0-3 3-3h3m10 0h3q3 0 3 3v3m0 10v3q0 3-3 3h-3M9 25H6q-3 0-3-3v-3" />
+        <circle cx="14" cy="14" r="5.5" />
+      </svg>
+      anonyview
+    </button>
+  );
 
   return (
     <div className="shell">
       <aside className="rail">
-        <button type="button" className="wordmark" onClick={() => navigate({ name: "home" })}>
-          anonyview
-        </button>
-        <div className="rail-search">{searchForm("rail-search")}</div>
+        {logo}
         <nav className="rail-nav" aria-label="Primary">
           {navItems.map(({ label, Icon, active, onClick }) => (
-            <button
-              key={label}
-              type="button"
-              className={`rail-item${active ? " active" : ""}`}
-              onClick={onClick}
-              aria-current={active ? "page" : undefined}
-            >
+            <button key={label} type="button" className={`rail-item${active ? " active" : ""}`}
+              onClick={onClick} aria-current={active ? "page" : undefined}>
               <Icon /> {label}
             </button>
           ))}
         </nav>
-        <p className="rail-foot">
-          Anonymous viewer for public profiles on this machine only. No Instagram login is stored.
-        </p>
+        <p className="rail-foot">Public profiles only. AnonyView never asks for your Instagram login.</p>
       </aside>
-
       <header className="topbar">
-        <button type="button" className="wordmark" onClick={() => navigate({ name: "home" })} aria-label="AnonyView home">
-          anonyview
-        </button>
-        {searchForm("top-search")}
+        {logo}
+        {!showHome && <button type="button" onClick={focusSearch} aria-label="Search"><SearchIcon /></button>}
       </header>
-
       <main className="main">
         <div className="main-inner">
-          {route.name === "home" && (
+          {!showHome && searchOpen && <div className="compact-search">{searchForm}</div>}
+          {showHome && (
             <div className="home">
               <h1>View a public profile</h1>
-              <p>Enter a username or a full Instagram URL. No login. Public profiles only.</p>
-              {searchForm("home-search")}
-              {recent.length > 0 && (
-                <section className="recent" id="recent-section" aria-label="Recently viewed">
+              <p>Enter an Instagram username or paste a profile, post or reel link.</p>
+              {searchForm}
+              <section ref={recent} tabIndex={-1} className="recent" id="recent-section" aria-label="Recently viewed" aria-busy={busy}>
+                <div className="recent-heading">
                   <h2>Recently viewed</h2>
-                  <div className="recent-list">
-                    {recent.map((u) => (
-                      <button key={u} type="button" className="chip" onClick={() => navigate({ name: "profile", username: u, tab: "posts" })}>
-                        @{u}
+                  {!!history?.usernames.length && <button type="button" disabled={busy}
+                    onClick={() => change({ type: "clear" })}>Clear history</button>}
+                </div>
+                {error ? (
+                  <>
+                    {hosted && error.code === "network" ? <ConnectionHelp /> : <p role="alert">Couldn’t update recent profiles. {error.message}</p>}
+                    <button disabled={busy} className="btn-secondary" type="button" onClick={() => change({ type: "load" })}>Reconnect</button>
+                  </>
+                ) : !history ? <p>Loading history…</p>
+                  : history.usernames.length === 0 ? <p>{history.enabled ? "No profiles viewed yet." : "History is off."}</p>
+                  : <div className="recent-list">
+                    {history.usernames.map((username) => (
+                      <button key={username} type="button" className="chip" onClick={() => navigate(profileRoute(username))}>
+                        <bdi>@{username}</bdi>
                       </button>
                     ))}
-                  </div>
-                </section>
-              )}
+                  </div>}
+                {history && (
+                  <label className="history-setting">
+                    <input type="checkbox" checked={history.enabled} disabled={busy}
+                      onChange={(event) => change({ type: "enable", enabled: event.target.checked })} />
+                    Save recent profiles on this device
+                  </label>
+                )}
+              </section>
+              <details className="privacy">
+                <summary>How private is this viewer?</summary>
+                <p>Only public content is available. {hosted
+                    ? "Searches go to the public AnonyView server on Railway. It holds public results in memory for up to five minutes. This browser saves up to eight recent profiles for 24 hours. Anyone using the same browser profile can see them."
+                    : "Instagram can see requests from your network. Your local server caches public data and can save recent profiles."}
+                  {" "}Clearing this list leaves the server cache and your browser history intact.</p>
+              </details>
             </div>
           )}
           {route.name === "invalid" && (
             <div className="state-box" role="alert">
-              <h2>That link does not look right</h2>
-              <p>The URL does not name a valid profile, post, or reel.</p>
-              <button type="button" className="btn-secondary" onClick={() => navigate({ name: "home" })}>
-                Go home
-              </button>
+              <h2>Invalid link</h2>
+              <p>Check the profile, tab or post link and try again.</p>
+              <button type="button" className="btn-secondary" onClick={focusSearch}>Go to search</button>
             </div>
           )}
-          {profileUsername !== null && (
-            <ProfileView
-              key={profileUsername}
-              username={profileUsername}
-              tab={underlyingTab}
-              onTabChange={(nextTab) => {
-                if (route.name === "profile") navigate({ name: "profile", username: route.username, tab: nextTab }, { preserveScroll: true });
-              }}
-              notify={notify}
-              onOpenPost={(code, kind, avatar) => {
-                setPostOrigin({ username: profileUsername, tab: underlyingTab, avatar });
-                navigate({ name: "post", code, kind });
-              }}
-              onOpenReels={(items, profile, startCode) => setReelsState({ items, profile, startCode })}
-              onStory={setStoryTarget}
-              suspended={route.name === "post"}
-            />
+          {route.name === "profile" && (
+            <ProfileView key={route.username} username={route.username} tab={route.tab} viewer={route.viewer} refresh={refresh}
+              onTabChange={(tab) => navigate(profileRoute(route.username, tab))}
+              onVisit={recordVisit} onClose={closeViewer}
+              onOpen={(viewer) => navigate(profileRoute(route.username, route.tab, viewer), route.viewer !== null)} />
           )}
         </div>
       </main>
-
       <nav className="bottomnav" aria-label="Primary mobile">
         {navItems.map(({ label, Icon, active, onClick }) => (
-          <button
-            key={label}
-            type="button"
-            className={active ? "active" : ""}
-            onClick={onClick}
-            aria-label={label}
-            aria-current={active ? "page" : undefined}
-          >
+          <button key={label} type="button" className={active ? "active" : ""} onClick={onClick}
+            aria-label={label} aria-current={active ? "page" : undefined}>
             <Icon />
           </button>
         ))}
       </nav>
-
       {route.name === "post" && (
-        <PostModal
-          code={route.code}
-          kind={route.kind}
-          username={postOrigin?.username ?? ""}
-          avatar={postOrigin?.avatar ?? ""}
-          notify={notify}
-          onClose={closePost}
-        />
-      )}
-      {reelsState !== null && (
-        <ReelView
-          items={reelsState.items}
-          startCode={reelsState.startCode}
-          profile={reelsState.profile}
-          notify={notify}
-          onClose={() => setReelsState(null)}
-        />
-      )}
-      {storyTarget !== null && <StoryViewer target={storyTarget} onClose={() => setStoryTarget(null)} />}
-      {toast !== null && (
-        <div key={toast.id} className="toast" role="status" onAnimationEnd={() => setToast(null)}>
-          {toast.message}
-        </div>
+        <PostModal key={route.kind + route.code} code={route.code} kind={route.kind} profile={null} onClose={closeViewer} />
       )}
     </div>
   );
-}
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
 }

@@ -1,6 +1,6 @@
 # AnonyView
 
-Local single-user viewer for public Instagram profiles. No Instagram login is stored or requested. Private content and login-only actions stay unavailable by design.
+Public web and standalone Android viewer for public Instagram profiles. No Instagram login is stored or requested. Private content and login-only actions stay unavailable by design.
 
 ## Run
 
@@ -14,8 +14,8 @@ Local single-user viewer for public Instagram profiles. No Instagram login is st
 ## Invariants
 
 1. Domain code stays pure (no I/O, no framework) — enforced by `scripts/check-boundaries.mjs` rule `boundary/domain-isolation`.
-2. Server and UI share `shared/` types only — enforced by `scripts/check-boundaries.mjs` rule `boundary/renderer-isolation`.
-3. All Instagram network access goes through `infra/` paced by the scheduler — enforced by rule `no-raw-fetch`.
+2. Server and UI share pure parsers, contracts and validators in `shared/` — enforced by `scripts/check-boundaries.mjs` rule `boundary/renderer-isolation`.
+3. All web Instagram network access goes through `infra/`. Metadata is paced by the scheduler, media uses its own bounded pool. Android uses equivalent controls in `data/` — enforced by rule `no-raw-fetch`.
 4. No pacing timers outside `infra/scheduler.ts`; request timeouts belong to infra clients (`ui/src/api.ts` excepted) — enforced by rule `no-timers`.
 5. No suppressions and no explicit `any` — enforced by rules `no-suppressions` and `no-any`.
 6. Input is parsed once into typed values at the boundary — enforced by `domain/username.ts` plus its tests.

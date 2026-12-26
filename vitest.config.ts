@@ -1,9 +1,10 @@
 import { defineConfig } from "vitest/config";
-
 export default defineConfig({
-  root: ".",
+  esbuild: { jsx:"automatic" },
   test: {
-    include: ["domain/**/*.test.ts", "infra/**/*.test.ts", "server/**/*.test.ts", "shared/**/*.test.ts", "ui/**/*.test.ts"],
+    include: ["{domain,infra,server,shared,ui,tests}/**/*.{test,spec}.{ts,tsx}"],
+    setupFiles: ["tests/offline.ts"],
+    maxWorkers: 2,
     testTimeout: 15000,
   },
 });

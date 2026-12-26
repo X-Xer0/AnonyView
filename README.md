@@ -1,79 +1,62 @@
-<p align="center">
-  <img src="scripts/launcher/anonyview.svg" width="96" alt="AnonyView logo">
-</p>
+<p align="center"><img src="ui/public/anonyview.svg" width="80" alt="AnonyView"></p>
 
-<h1 align="center">AnonyView</h1>
+# AnonyView
 
-<p align="center">A local viewer for public Instagram profiles, with no Instagram login.</p>
+[Open the web viewer](https://x-xer0.github.io/AnonyView/) · [Android](android/README.md) · [Privacy and architecture](docs/architecture.md) · [Checks](docs/feature-map.yaml)
 
----
+Enter a username or paste a public Instagram profile, post or reel link. AnonyView
+never asks for an Instagram login. Posts, reels, highlights and stories are
+available only when Instagram serves them to logged-out viewers. A visible
+cover does not guarantee a playable item. Private content, tagging and social
+actions remain unavailable. AnonyView is independent of Instagram.
 
-[Quick start](#quick-start) · [What it does](#what-it-does) · [Commands](#commands) · [Project layout](#project-layout)
+## Web
 
----
+Open the link above in a regular browser tab. GitHub Pages serves the interface.
+The shared Railway API handles public lookups. The first request may take longer
+after the free service sleeps. A login requirement or throttle can affect everyone
+using that server. A login requirement ends the lookup. There is no sign-in step.
 
-AnonyView runs on your own machine and shows public Instagram profiles,
-posts, reels, stories, and highlights without asking for an Instagram
-account or password. It is for single-user local browsing: the server only
-listens on `127.0.0.1`, private or login-only content stays unavailable, and
-no credentials or session cookies are stored.
+**Privacy**. The hosted viewer keeps up to eight recently opened public profiles
+in this browser for 24 hours, removing expired entries on access. Use **Clear
+history** or turn off **Save recent profiles on this device** to erase them.
+Anyone sharing the same browser profile can see them. These controls are separate
+from your browser's own browsing history and any browser sync. The web app
+sends individual lookup requests to Railway. It never uploads the recent list.
+The server briefly reuses public responses in memory. Hosts still process
+network metadata such as IP addresses. See [data flow](docs/architecture.md).
 
-## Quick start
+## Run locally
 
-Requires Node 22 or newer and npm 10 or newer (see `package.json` and
-`.nvmrc`). Install dependencies and start the API and the web interface:
+Use Linux, Node 24 and npm 10 or newer. The supported Node lines are
+22.12+, 24 and 26. For local development, run the following and open
+[the development server](http://127.0.0.1:5173).
 
-```bash
+```sh
 make setup
 make dev
 ```
 
-Then open `http://127.0.0.1:5173` in your browser. The API runs on port
-8787 and the Vite web interface on port 5173.
+For a production-style local build, run `make build && npm start` and open
+[the loopback server](http://127.0.0.1:8787). This separate local mode keeps
+its own history and cache under `.cache/`. Stop with Ctrl+C. The old desktop
+launcher, browser window and watchdog have been retired.
 
-To run a built version instead, use `npm run build && npm start`, then open
-`http://127.0.0.1:8787`. On Linux, `scripts/launcher/install.sh` installs a
-desktop launcher entry; see that script for details.
+## Verification and deployment
 
-## What it does
-
-- [server](server): the local Hono API server (loopback only), in
-  `server/index.ts`
-- [ui](ui): the React web interface; it talks to the local `/api` only
-- [shared](shared): types and the single input parser shared by server and UI
-- [domain](domain): pure parsing and normalisation of Instagram page data
-- [infra](infra): all Instagram network access, pacing, disk cache, and the
-  CDN media proxy
-- [scripts](scripts): helper scripts, including the Linux launcher installer
-  in `scripts/launcher/install.sh`
-
-See [docs/architecture.md](docs/architecture.md) for how the parts fit
-together. A standalone Android app with the same idea lives in
-[android](android/README.md).
-
-Fetched pages are cached on disk in `.cache/`; treat that folder as local
-data and do not share it. Only public profiles can be viewed, by design.
-
-## Commands
-
-| Command | What it does |
+| Command | Result |
 |---|---|
-| `make verify` | typecheck, boundary check, tests, and build |
-| `make verify-full` | `make verify` plus a driver smoke run |
-| `make drive ARGS="smoke"` | run the driver against fixture data |
-| `make audit` | dependency audit at high severity and above |
-| `make clean` | remove build output and caches |
+| `make verify` | Type checks, source rules, offline tests, local and Pages builds, driver isolation |
+| `node_modules/.bin/playwright-core install chromium` | Install browser once, or set `CHROMIUM_PATH` |
+| `make verify-full` | Verification plus browser journeys with synthetic profiles and local media |
+| `make artifacts` | List local run bundles |
+| `make clean` | Remove build products and npm cache, preserving viewer data |
+| `make audit` | Separate, online dependency advisory check |
 
-## Project layout
-
-```
-AnonyView/
-├── server/       # local API server
-├── ui/           # React web interface
-├── shared/       # shared types and input parser
-├── domain/       # Instagram page parsing (pure, no I/O)
-├── infra/        # network access, cache, media proxy
-├── android/      # standalone Android app
-├── docs/         # architecture and project notes
-└── scripts/      # launcher and helper scripts
-```
+The [workflow](.github/workflows/ci.yml) verifies pull requests. On main,
+the Pages job publishes only `dist-pages/` after web checks. Railway runs
+one instance of the Node API. With Railway CLI already linked to the intended
+project, `scripts/deploy-api.sh` uploads only API build inputs to the
+`anonyview` service. It does not deploy other services. The two public
+origins are defined in [shared/deployment.ts](shared/deployment.ts).
+Android builds and signing remain [separate](android/README.md).

@@ -1,308 +1,134 @@
 package com.anonyview.app.ui.screens
 
-import androidx.annotation.OptIn
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.*
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.res.*
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.media3.common.util.UnstableApi
 import com.anonyview.app.R
 import com.anonyview.app.core.Format
-import com.anonyview.app.data.AnonyRepository
-import com.anonyview.app.domain.MediaDetailDTO
-import com.anonyview.app.ui.PostViewModel
-import com.anonyview.app.ui.components.ErrorState
-import com.anonyview.app.ui.components.MediaImage
-import com.anonyview.app.ui.components.VideoSurface
-import com.anonyview.app.ui.theme.AccentBlue
-import com.anonyview.app.ui.theme.AccentTextDark
+import com.anonyview.app.data.*
+import com.anonyview.app.domain.*
+import com.anonyview.app.ui.*
+import com.anonyview.app.ui.components.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-@OptIn(UnstableApi::class)
 @Composable
-fun PostScreen(
-  repo: AnonyRepository,
-  code: String,
-  username: String,
-  avatar: String,
-  kind: String,
-  onClose: () -> Unit,
-  onNotify: (String) -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  val vm: PostViewModel = viewModel(key = code, factory = PostViewModel.factory(repo, code))
-  val state = vm.state
-  val isDark = !MaterialTheme.colorScheme.background.luminanceIsLight()
-  val accentText = if (isDark) AccentTextDark else AccentBlue
+fun PostScreen(repo: AnonyRepository, code: String, owner: Owner?, onClose: () -> Unit) {
+  ViewerFrame(owner?.username ?: stringResource(R.string.post), onClose) {
+    PostBody(repo, code, owner)
+  }
+}
 
-  Column(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-    // Author bar (56dp)
-    Row(
-      Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
-        Icon(Icons.Filled.Close, contentDescription = "Close post")
-      }
-      if (username.isNotEmpty()) {
-        if (avatar.isNotEmpty()) {
-          MediaImage(avatar, contentDescription = null, modifier = Modifier.size(34.dp).clip(CircleShape), targetWidthPx = 120)
-          Spacer(Modifier.width(10.dp))
-        }
-        Text(username, style = MaterialTheme.typography.titleMedium, maxLines = 1)
-        Text("  •  ", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        TextButton(onClick = { onNotify(LOGIN_DISABLED) }, modifier = Modifier.heightIn(min = 48.dp)) {
-          Text("Follow", color = accentText)
+@Composable
+internal fun ViewerFrame(title: String, onClose: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+  CompositionLocalProvider(LocalContentColor provides Color.White) {
+    Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+      Row(Modifier.fillMaxWidth().padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("\u2068$title\u2069", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+          Icon(Icons.Default.Close, stringResource(R.string.close))
         }
       }
-    }
-    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-
-    when {
-      state.loading -> {
-        Box(Modifier.fillMaxWidth().fillMaxHeight(0.52f).background(Color.Black), contentAlignment = Alignment.Center) {
-          CircularProgressIndicator(color = Color.White)
-        }
-      }
-      state.error != null -> {
-        Box(Modifier.fillMaxWidth().fillMaxHeight(0.52f), contentAlignment = Alignment.Center) {
-          ErrorState(
-            title = "Post unavailable",
-            message = state.error,
-            onRetry = { vm.retry() },
-            icon = painterResource(R.drawable.ic_lock),
-          )
-        }
-      }
-      state.post == null -> Unit
-      state.post.items.isEmpty() -> {
-        Box(Modifier.fillMaxWidth().fillMaxHeight(0.52f), contentAlignment = Alignment.Center) {
-          ErrorState(title = "No playable media", message = "This post contained no image or video that logged-out viewing can reach.")
-        }
-      }
-      else -> {
-        PostBody(
-          post = state.post,
-          username = username,
-          accentText = accentText,
-          onNotify = onNotify,
-        )
-      }
+      content()
     }
   }
 }
 
-private fun androidx.compose.ui.graphics.Color.luminanceIsLight(): Boolean {
-  // Background luminance heuristic: white/black theme backgrounds.
-  return (red + green + blue) / 3f > 0.5f
+/** The effect and all result data belong to this visible route. Leaving cancels this subscriber. */
+@Composable
+internal fun <T> ViewerLoad(
+  id: String,
+  load: suspend (refresh: Boolean) -> Resolved<T>,
+  content: @Composable (Resolved<T>, (() -> Unit)?) -> Unit,
+) {
+  var attempt by remember(id) { mutableIntStateOf(0) }
+  var refreshed by remember(id) { mutableStateOf(false) }
+  var result by remember(id, attempt) { mutableStateOf<Resolved<T>?>(null) }
+  var error by remember(id, attempt) { mutableStateOf<UpstreamException?>(null) }
+  LaunchedEffect(id, attempt) {
+    try { result = load(refreshed) }
+    catch (cancelled: CancellationException) { throw cancelled }
+    catch (failure: UpstreamException) { error = failure }
+    catch (_: Exception) { error = UpstreamException(UpstreamErrorCode.BAD_RESPONSE) }
+  }
+  val failure = error
+  val value = result
+  if (failure != null || value == null) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+      if (failure == null) CircularProgressIndicator(color = Color.White)
+      else ErrorState(stringResource(R.string.unavailable), failureText(failure),
+        if (failure.code.retryable) ({ attempt++ }) else null, modifier = Modifier.verticalScroll(rememberScrollState()))
+    }
+  } else key(attempt) {
+    content(value, if (refreshed) null else ({ refreshed = true; attempt++ }))
+  }
 }
 
-@OptIn(UnstableApi::class)
 @Composable
-private fun PostBody(
-  post: MediaDetailDTO,
-  username: String,
-  accentText: Color,
-  onNotify: (String) -> Unit,
-) {
-  var muted by remember(post.code) { mutableStateOf(false) }
-  val pagerState = rememberPagerState(initialPage = 0, pageCount = { post.items.size })
-  val scope = androidx.compose.runtime.rememberCoroutineScope()
-
-  Column(Modifier.fillMaxSize()) {
-    Box(
-      Modifier
-        .fillMaxWidth()
-        .fillMaxHeight(0.58f)
-        .background(Color.Black)
-        .semantics {
-          contentDescription =
-            if (post.items.size > 1) "Item ${pagerState.currentPage + 1} of ${post.items.size}" else "Post media"
-        },
-    ) {
-      HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
-        val item = post.items[page]
-        if (item.type == "video") {
-          VideoSurface(
-            url = item.url,
-            modifier = Modifier.fillMaxSize(),
-            playing = pagerState.currentPage == page,
-            muted = muted,
-            loop = true,
-            fill = false,
-            onErrorAutoMute = { muted = true },
-          )
-        } else {
-          MediaImage(
-            url = item.url,
-            contentDescription = if (username.isNotEmpty()) "Post by $username" else "Post",
-            modifier = Modifier.fillMaxSize(),
-            contentScale = androidx.compose.ui.layout.ContentScale.Fit,
-            targetWidthPx = 1080,
-          )
-        }
-      }
+internal fun PostBody(repo: AnonyRepository, code: String, owner: Owner?) {
+  ViewerLoad(code, { refresh -> repo.post(code, owner, refresh) }) { resolved, refresh ->
+    val post = resolved.value
+    val pager = rememberPagerState(pageCount = { post.items.size })
+    val scope = rememberCoroutineScope()
+    var expanded by rememberSaveable(code) { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize()) {
       if (post.items.size > 1) {
-        if (pagerState.currentPage > 0) {
-          PagerArrow(
-            directionLeft = true,
-            modifier = Modifier.align(Alignment.CenterStart).padding(start = 8.dp),
-          ) {
-            scope.launch { pagerState.animateScrollToPage(pagerState.currentPage - 1) }
-          }
-        }
-        if (pagerState.currentPage < post.items.size - 1) {
-          PagerArrow(
-            directionLeft = false,
-            modifier = Modifier.align(Alignment.CenterEnd).padding(end = 8.dp),
-          ) {
-            scope.launch { pagerState.animateScrollToPage(pagerState.currentPage + 1) }
-          }
-        }
-        Row(
-          Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
-          horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-          post.items.indices.forEach { i ->
-            Box(
-              Modifier
-                .size(7.dp)
-                .clip(CircleShape)
-                .background(if (i == pagerState.currentPage) Color.White else Color.White.copy(alpha = 0.45f)),
-            )
-          }
-        }
+        PositionBar(pager.currentPage, post.items.size) { index -> scope.launch { pager.scrollToPage(index) } }
       }
-    }
-
-    Column(
-      Modifier
-        .fillMaxSize()
-        .verticalScroll(rememberScrollState())
-        .padding(horizontal = 16.dp),
-    ) {
-      Spacer(Modifier.height(12.dp))
-      SelectionContainer {
-        if (post.caption.isNotEmpty()) {
-          val annotated =
-            buildAnnotatedString {
-              if (username.isNotEmpty()) {
-                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(username) }
-                append(" ")
-              }
-              append(post.caption)
-            }
-          Text(annotated, style = MaterialTheme.typography.bodyMedium)
+      HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth().weight(1f)) { index ->
+        val item = post.items[index]
+        if (pager.currentPage == index) {
+          key(code, index) {
+            ActiveMedia(item, stringResource(R.string.media_label, index + 1), Modifier.fillMaxSize(), onRefresh = refresh)
+          }
         } else {
-          Text("No caption.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+          val poster = if (item.type == "video") item.poster else item.url
+          MediaImage(poster, null, Modifier.fillMaxSize())
         }
       }
-      Spacer(Modifier.height(8.dp))
-      Text(
-        "Comments need login in the anonymous viewer.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-
-      Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        ActionIcon(R.drawable.ic_heart_outline, "Like") { onNotify(LOGIN_DISABLED) }
-        ActionIcon(R.drawable.ic_comment, "Comment") { onNotify(LOGIN_DISABLED) }
-        ActionIcon(R.drawable.ic_share, "Share") { onNotify(LOGIN_DISABLED) }
-        Spacer(Modifier.weight(1f))
-        ActionIcon(R.drawable.ic_bookmark, "Save") { onNotify(LOGIN_DISABLED) }
-      }
-
-      if (post.likeCount != null) {
-        Text("${Format.count(post.likeCount)} likes", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 4.dp))
-      }
-      val dateLabel = Format.date(post.takenAt)
-      if (dateLabel.isNotEmpty()) {
-        Text(
-          dateLabel.uppercase(),
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          modifier = Modifier.padding(top = 4.dp, bottom = 16.dp),
-        )
-      } else {
-        Spacer(Modifier.height(16.dp))
+      Column(Modifier.fillMaxWidth().weight(if (expanded) 1f else .35f, fill = false).verticalScroll(rememberScrollState())
+        .padding(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        val age = provenanceText(resolved.provenance)
+        Text(listOf(age, Format.date(post.takenAt)).filter(String::isNotBlank).joinToString(" · "),
+          color = Color.LightGray, style = MaterialTheme.typography.bodySmall)
+        if (post.partial) Text(stringResource(R.string.partial))
+        val counts = mutableListOf<String>()
+        post.likeCount?.let { counts += pluralStringResource(R.plurals.likes, if (it == 1L) 1 else 2, Format.count(it)) }
+        post.commentCount?.let { counts += pluralStringResource(R.plurals.comments, if (it == 1L) 1 else 2, Format.count(it)) }
+        if (counts.isNotEmpty()) Text(counts.joinToString(" · "), style = MaterialTheme.typography.bodyMedium)
+        if (post.caption.isNotBlank()) {
+          Text(post.caption, style = MaterialTheme.typography.bodyMedium, maxLines = if (expanded) Int.MAX_VALUE else 2,
+            overflow = TextOverflow.Ellipsis)
+          TextButton(onClick = { expanded = !expanded }, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(stringResource(if (expanded) R.string.collapse else R.string.expand), color = Color.White)
+          }
+        }
       }
     }
   }
 }
 
 @Composable
-private fun PagerArrow(directionLeft: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-  Box(
-    modifier
-      .size(48.dp)
-      .clip(CircleShape)
-      .background(Color.White.copy(alpha = 0.92f))
-      .clickable(onClick = onClick)
-      .semantics { contentDescription = if (directionLeft) "Previous item" else "Next item" },
-    contentAlignment = Alignment.Center,
-  ) {
-    Icon(
-      painter = painterResource(if (directionLeft) R.drawable.ic_chevron_left else R.drawable.ic_chevron_right),
-      contentDescription = null,
-      tint = Color(0xFF171717),
-      modifier = Modifier.size(22.dp),
-    )
-  }
-}
-
-
-@Composable
-private fun ActionIcon(iconRes: Int, label: String, onClick: () -> Unit) {
-  IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
-    Icon(
-      painter = painterResource(iconRes),
-      contentDescription = label,
-      tint = MaterialTheme.colorScheme.onSurface,
-      modifier = Modifier.size(26.dp),
-    )
+internal fun PositionBar(index: Int, total: Int, move: (Int) -> Unit) {
+  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+    IconButton(enabled = index > 0, onClick = { move(index - 1) }, modifier = Modifier.size(48.dp)) {
+      Icon(painterResource(R.drawable.ic_chevron_left), stringResource(R.string.previous))
+    }
+    Text(stringResource(R.string.position, index + 1, total), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    IconButton(enabled = index < total - 1, onClick = { move(index + 1) }, modifier = Modifier.size(48.dp)) {
+      Icon(painterResource(R.drawable.ic_chevron_right), stringResource(R.string.next))
+    }
   }
 }

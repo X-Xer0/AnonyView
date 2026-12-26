@@ -3,7 +3,7 @@ import {
   candidateWidth,
   extractPageData,
   findMediaObject,
-  iphoneStoryItems,
+  storyContent,
   mergeUserBlocks,
   timelineConnection,
   toMediaDetail,
@@ -124,7 +124,9 @@ describe("toPage", () => {
       page_info: { end_cursor: "CURSOR1", has_next_page: true },
     };
     const page = toPage(conn);
-    expect(page.items).toHaveLength(2);
+    expect(page.items).toHaveLength(3);
+    expect(page.items[2]?.thumbnailUrl).toBe("");
+    expect(page.partial).toBe(true);
     expect(page.items[0]?.kind).toBe("image");
     expect(page.items[1]?.kind).toBe("reel");
     expect(page.endCursor).toBe("CURSOR1");
@@ -132,7 +134,7 @@ describe("toPage", () => {
   });
 
   it("returns a partial empty page for a missing connection", () => {
-    expect(toPage(null)).toEqual({ items: [], endCursor: null, hasNextPage: false, partial: true });
+    expect(toPage(null)).toEqual({ items: [], endCursor: null, hasNextPage: false, continuation: "unknown", rejected: 0, partial: true });
   });
 
   it("finds the timeline connection on the second user block", () => {
@@ -224,7 +226,7 @@ describe("logged-out rendition choice", () => {
   });
 });
 
-describe("iphoneStoryItems", () => {
+describe("storyContent", () => {
   it("maps video and image items and skips empty ones", () => {
     const payload = {
       reels: {
@@ -248,16 +250,17 @@ describe("iphoneStoryItems", () => {
         },
       },
     };
-    const items = iphoneStoryItems(payload, "highlight:42");
+    const result = storyContent(payload, "highlight:42");
+    const items = result?.available ? result.items : [];
     expect(items).toHaveLength(2);
     expect(items[0]).toEqual({ type: "video", url: "https://scontent.cdninstagram.com/v.mp4", takenAt: 1760000000 });
     expect(items[1]?.type).toBe("image");
   });
 
   it("returns empty for missing reels without throwing", () => {
-    expect(iphoneStoryItems({}, "highlight:1")).toEqual([]);
-    expect(iphoneStoryItems(null, "highlight:1")).toEqual([]);
-    expect(iphoneStoryItems({ reels: {} }, "42")).toEqual([]);
+    expect(storyContent({}, "highlight:1")).toBeNull();
+    expect(storyContent(null, "highlight:1")).toBeNull();
+    expect(storyContent({ reels: {} }, "42")).toBeNull();
   });
 });
 
@@ -289,6 +292,7 @@ describe("audit hardening", () => {
   it("toProfile keeps numeric highlight ids", () => {
     const profile = toProfile({
       username: "someone",
+      is_private: false,
       lox_highlights_connection: {
         edges: [{ node: { id: 1790001, title: "T", cover_media_thumbnail_url: "https://scontent.cdninstagram.com/c.jpg" } }],
       },

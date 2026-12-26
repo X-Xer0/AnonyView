@@ -14,7 +14,9 @@ class FormatTest {
     assertEquals("1.2M", Format.count(1200000))
     assertEquals("2.5B", Format.count(2500000000L))
     assertEquals("1T", Format.count(1000000000000L))
-    assertEquals("-1.5K", Format.count(-1500))
+    assertEquals("—", Format.count(-1500))
+    assertEquals("—", Format.count(Long.MIN_VALUE))
+    assertEquals("", Format.date(Long.MAX_VALUE))
   }
 
   @Test fun dates() {

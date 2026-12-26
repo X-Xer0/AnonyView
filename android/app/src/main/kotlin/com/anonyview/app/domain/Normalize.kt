@@ -1,380 +1,341 @@
 package com.anonyview.app.domain
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
+import java.net.URI
 
-/**
- * Port of domain/normalize.ts (post-audit version). Works on org.json trees.
- * Every function is total: malformed shapes degrade to empty/null, never throw.
- */
+private fun JSONObject?.str(key: String) = this?.opt(key) as? String ?: ""
+private fun JSONObject?.obj(key: String) = this?.optJSONObject(key)
+private fun JSONObject?.arr(key: String) = this?.optJSONArray(key)
+private fun JSONObject?.number(key: String): Long? =
+  this?.opt(key)?.toString()?.toLongOrNull()?.takeIf { it in 0..MAX_EXACT }
 
-private fun JSONObject?.str(key: String): String {
-  if (this == null) return ""
-  val v = opt(key) ?: return ""
-  return if (v is String) v else ""
+const val FIRST_DATE = 1_000_000_000L
+const val LAST_DATE = 4_102_444_800L
+private fun JSONObject.time(key: String): Long? =
+  number(key)?.let { if (it >= 1_000_000_000_000L) it / 1000 else it }?.takeIf { it in FIRST_DATE..LAST_DATE }
+
+fun validMediaUrl(raw: String): Boolean {
+  if (raw.length !in 1..8_192) return false
+  val uri = try { URI(raw) } catch (_: java.net.URISyntaxException) { return false }
+  val host = uri.host?.lowercase() ?: return false
+  return uri.scheme == "https" && uri.port in listOf(-1, 443) && uri.rawUserInfo == null &&
+    uri.rawFragment == null && listOf("cdninstagram.com", "fbcdn.net").any { host == it || host.endsWith(".$it") }
 }
 
-private fun JSONObject?.num(key: String): Double? {
-  if (this == null || !has(key) || isNull(key)) return null
-  return when (val v = opt(key)) {
-    is Number -> v.toDouble().takeIf { it.isFinite() }
-    is String -> v.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
-    else -> null
+private fun JSONObject.media(vararg fields: String) = fields.firstNotNullOfOrNull { str(it).takeIf(::validMediaUrl) }.orEmpty()
+
+// org.json recursively constructs the tree before traversal. Check depth and size ahead of it.
+private fun bounded(raw: String): Boolean {
+  var depth = 0
+  var inString = false
+  var escape = false
+  var elements = 0
+  for (c in raw) {
+    if (inString) {
+      if (escape) escape = false else if (c == '\\') escape = true else if (c == '"') inString = false
+    } else when (c) {
+      '"' -> inString = true
+      '[', '{' -> if (++depth > 64) return false
+      ']', '}' -> if (--depth < 0) return false
+      ',' -> if (++elements > 100_000) return false
+      '/', '\'' -> return false // Avoid lenient parser extensions that change bracket interpretation.
+    }
+  }
+  return depth == 0 && !inString
+}
+
+fun boundedObject(raw: String): JSONObject? =
+  if (bounded(raw)) try { JSONObject(raw) } catch (_: JSONException) { null } else null
+
+private class Walk {
+  private var remaining = 100_000
+  val exhausted get() = remaining <= 0
+  fun visit(node: Any?, fn: (JSONObject) -> Unit, depth: Int = 0) {
+    if (depth > 64 || --remaining < 0) return
+    when (node) {
+      is JSONArray -> for (i in 0 until minOf(remaining, node.length())) {
+        if (remaining <= 0) return
+        visit(node.opt(i), fn, depth + 1)
+      }
+      is JSONObject -> {
+        fn(node)
+        val keys = node.keys()
+        while (remaining > 0 && keys.hasNext()) visit(node.opt(keys.next()), fn, depth + 1)
+      }
+    }
   }
 }
 
-private fun JSONObject?.obj(key: String): JSONObject? {
-  if (this == null || !has(key) || isNull(key)) return null
-  return optJSONObject(key)
-}
-
-private fun JSONObject?.arr(key: String): JSONArray? {
-  if (this == null || !has(key) || isNull(key)) return null
-  return optJSONArray(key)
-}
-
-private fun asUnixSeconds(v: Double?): Long? {
-  if (v == null) return null
-  val n = v.toLong()
-  return if (n > 1_000_000_000_000L) n / 1000 else n
-}
-
-private const val MAX_WALK_DEPTH = 64
+private val script = Regex("""<script[^>]*type\s*=\s*["']application/json["'][^>]*>(.*?)</script\s*>""",
+  setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
 
 fun extractPageData(html: String): List<JSONObject> {
   val out = mutableListOf<JSONObject>()
-  val scriptRe = Regex("""<script[^>]*type\s*=\s*["']application/json["'][^>]*>(.*?)</script\s*>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-  for (match in scriptRe.findAll(html)) {
-    val body = match.groupValues.getOrNull(1) ?: continue
+  val walk = Walk()
+  var remaining = 10 * 1024 * 1024
+  var scripts = 0
+  for (match in script.findAll(html)) {
+    if (++scripts > 256) return emptyList()
+    val group = match.groups[1] ?: continue
+    if (group.range.last - group.range.first >= remaining) return emptyList()
+    val body = group.value.trim()
+    remaining -= body.toByteArray().size
+    if (remaining < 0) return emptyList()
+    if (!bounded(body)) return emptyList()
     try {
-      walkEmbedded(tryParse(body), out)
-    } catch (_: Exception) {
-      // A malformed script block must not sink the whole page.
-    }
+      val root = if (body.startsWith("[")) JSONArray(body) else JSONObject(body)
+      walk.visit(root, { node -> node.obj("__bbox").obj("result").obj("data")?.let(out::add) })
+      if (walk.exhausted) return emptyList()
+    } catch (_: JSONException) { continue }
   }
   return out
 }
 
-private fun tryParse(body: String): Any? =
-  try {
-    val trimmed = body.trim()
-    when {
-      trimmed.startsWith("{") -> JSONObject(trimmed)
-      trimmed.startsWith("[") -> JSONArray(trimmed)
-      else -> null
-    }
-  } catch (_: Exception) {
-    null
-  }
-
-private fun walkEmbedded(root: Any?, out: MutableList<JSONObject>) {
-  val stack = mutableListOf<Pair<Any?, Int>>(root to 0)
-  while (stack.isNotEmpty()) {
-    val (node, depth) = stack.removeAt(stack.size - 1)
-    if (depth > MAX_WALK_DEPTH) continue
-    when (node) {
-      is JSONArray -> {
-        for (i in node.length() - 1 downTo 0) stack.add(node.opt(i) to depth + 1)
-      }
-      is JSONObject -> {
-        val data = node.obj("__bbox")?.obj("result")?.obj("data")
-        if (data != null) out.add(data)
-        val keys = node.keys()
-        val values = mutableListOf<Any?>()
-        while (keys.hasNext()) values.add(node.opt(keys.next()))
-        for (i in values.size - 1 downTo 0) stack.add(values[i] to depth + 1)
-      }
-      else -> Unit
-    }
-  }
+private fun JSONObject.id(field: String) = decimalId(opt(field))
+private fun JSONObject.owners() = setOfNotNull(id("id"), id("pk"))
+private fun visibility(v: Any?) = when (v) {
+  true, 1, 1L, "true", "1" -> Visibility.PRIVATE
+  false, 0, 0L, "false", "0" -> Visibility.PUBLIC
+  else -> Visibility.UNKNOWN
 }
 
-/**
- * Merge user blocks for one identity only. Blocks naming a different user are
- * ignored when [expectedUsername] is given; later blocks only fill empty fields.
- */
+private fun completeness(v: Any?): Int = when (v) {
+  is JSONObject -> v.arr("edges")?.let { 1 + minOf(100, it.length()) } ?: 0
+  is JSONArray -> v.length()
+  is String -> if (v.isBlank()) 0 else v.length
+  null, JSONObject.NULL -> 0
+  else -> 1
+}
+
+private fun JSONObject.matchesOwner(name: String, pk: String?, id: String?): Boolean {
+  if (str("username").isNotEmpty() && !str("username").equals(name, true)) return false
+  val user = id("pk")
+  val page = id("id")
+  return (user != null || page != null) && (user == null || user == (pk ?: id)) && (page == null || page == (id ?: pk))
+}
+
 fun mergeUserBlocks(datas: List<JSONObject>, expectedUsername: String? = null): JSONObject {
-  val merged = JSONObject()
-  val want = expectedUsername?.lowercase()
-  fun apply(u: JSONObject) {
-    val name = u.str("username").lowercase()
-    if (want != null && name.isNotEmpty() && name != want) return
-    val keys = u.keys()
-    while (keys.hasNext()) {
-      val k = keys.next()
-      val v = u.opt(k) ?: continue
-      val cur = merged.opt(k)
-      val curEmpty = cur == null || cur == JSONObject.NULL || (cur is String && cur.isEmpty())
-      val newEmpty = v == JSONObject.NULL || (v is String && v.isEmpty())
-      if (merged.opt(k) == null || (curEmpty && !newEmpty)) merged.put(k, v)
-    }
+  val blocks = datas.flatMap { listOfNotNull(it.obj("xig_user_by_username"), it.obj("node").obj("xig_user_by_username")) }
+  val name = expectedUsername?.lowercase() ?: blocks.firstOrNull { it.str("username").isNotBlank() }?.str("username")?.lowercase()
+    ?: return JSONObject()
+  val named = blocks.filter { it.str("username").lowercase() == name }
+  val pks = named.mapNotNull { it.id("pk") }.distinct()
+  val ids = named.mapNotNull { it.id("id") }.distinct()
+  if (pks.size > 1 || ids.size > 1 || (pks + ids).isEmpty()) return JSONObject()
+  val userId = pks.firstOrNull()
+  val pageId = ids.firstOrNull()
+  if (userId != null && pageId != null && userId != pageId &&
+      named.none { it.id("pk") == userId && it.id("id") == pageId }) return JSONObject()
+  val verified = blocks.filter { it.matchesOwner(name, userId, pageId) }
+  val merged = JSONObject().put("username", name).put("id", ids.firstOrNull()).put("pk", pks.firstOrNull())
+  val flags = verified.filter { it.has("is_private") }.map { visibility(it.opt("is_private")) }
+  // A named denial always takes priority even if a supplemental block omitted the ID.
+  when {
+    (named + verified).any { visibility(it.opt("is_private")) == Visibility.PRIVATE } -> merged.put("is_private", true)
+    flags.isNotEmpty() && flags.all { it == Visibility.PUBLIC } -> merged.put("is_private", false)
   }
-  for (d in datas) {
-    d.obj("xig_user_by_username")?.let { apply(it) }
-    d.obj("node")?.obj("xig_user_by_username")?.let { apply(it) }
+  for (field in listOf("full_name", "biography", "profile_pic_url_hd", "profile_pic_url", "follower_count",
+      "following_count", "media_count", "all_media_count", "is_verified", "latest_reel_media",
+      "lox_highlights_connection", "polaris_ordered_timeline_connection")) {
+    verified.maxByOrNull { completeness(it.opt(field)) }?.opt(field)?.let { merged.put(field, it) }
   }
   return merged
 }
 
-private fun findConnection(datas: List<JSONObject>, user: JSONObject, key: String): JSONObject? {
-  user.obj(key)?.let { return it }
-  for (d in datas) {
-    d.obj("node")?.obj(key)?.let { return it }
-    d.obj(key)?.let { return it }
+fun timelineConnection(datas: List<JSONObject>, user: JSONObject): JSONObject? {
+  val key = "polaris_ordered_timeline_connection"
+  fun matches(candidate: JSONObject) = candidate.matchesOwner(user.str("username"), user.id("pk"), user.id("id"))
+  val connections = mutableListOf<JSONObject>()
+  user.obj(key)?.let(connections::add)
+  for (data in datas) {
+    for (block in listOfNotNull(data, data.obj("node"))) {
+      val enclosed = block.obj("xig_user_by_username")
+      if (block.owners().isNotEmpty()) {
+        if (!matches(block)) continue
+      } else if (enclosed == null || !matches(enclosed)) continue
+      block.obj(key)?.let(connections::add)
+    }
   }
-  return null
+  return connections.maxByOrNull(::completeness)
 }
 
-fun toProfile(user: JSONObject): ProfileDTO {
-  val highlights = mutableListOf<HighlightDTO>()
+fun storyHint(visibility: Visibility, latest: Long?, nowMs: Long): StoryStatus = when {
+  visibility == Visibility.PRIVATE || latest == 0L -> StoryStatus.ABSENT
+  visibility != Visibility.PUBLIC || latest == null || latest > nowMs / 1000 + 300 -> StoryStatus.UNKNOWN
+  nowMs / 1000 - latest >= 86_400 -> StoryStatus.ABSENT
+  else -> StoryStatus.REPORTED
+}
+
+fun toProfile(user: JSONObject, nowMs: Long): ProfileDTO {
+  val visibility = visibility(user.opt("is_private"))
   val lox = user.obj("lox_highlights_connection")
-  val edges = lox?.arr("edges")
-  if (edges != null) {
-    for (i in 0 until edges.length()) {
-      val node = edges.optJSONObject(i)?.obj("node") ?: continue
-      val idNum = node.num("id")
-      val id = node.str("id").ifEmpty { idNum?.let { it.toLong().toString() } ?: "" }
-      val cover = node.str("cover_media_cropped_thumbnail_url").ifEmpty { node.str("cover_media_thumbnail_url") }
-      if (id.isNotEmpty() && cover.isNotEmpty()) {
-        highlights.add(HighlightDTO(id, node.str("title").ifEmpty { "Highlight" }, cover))
+  val edges = lox.arr("edges")
+  val highlights = linkedMapOf<String, HighlightDTO>()
+  var partial = (edges?.length() ?: 0) > 100 || lox.obj("page_info")?.opt("has_next_page") == true
+  if (visibility == Visibility.PUBLIC && edges != null) {
+    for (i in 0 until minOf(edges.length(), 100)) {
+      val node = edges.optJSONObject(i).obj("node")
+      val id = decimalId(node?.opt("id"), 5)
+      if (id == null || node == null) { partial = true; continue }
+      val cover = node.media("cover_media_cropped_thumbnail_url", "cover_media_thumbnail_url")
+      if (cover.isEmpty()) partial = true
+      if (id !in highlights || (highlights[id]?.coverUrl.isNullOrEmpty() && cover.isNotEmpty())) {
+        highlights[id] = HighlightDTO(id, node.str("title").take(200).ifBlank { "Highlight" }, cover)
       }
     }
   }
-  val latestReel = user.num("latest_reel_media")
-  val privateRaw = if (user.has("is_private") && !user.isNull("is_private")) user.opt("is_private") else null
-  val isPrivate = privateRaw == true || privateRaw == 1 || privateRaw == "true"
+  val latest = if (user.number("latest_reel_media") == 0L) 0L else user.time("latest_reel_media")
   return ProfileDTO(
-    username = user.str("username"),
-    fullName = user.str("full_name"),
-    biography = user.str("biography"),
-    profilePicUrl = user.str("profile_pic_url_hd").ifEmpty { user.str("profile_pic_url") },
-    followers = user.num("follower_count")?.toLong(),
-    following = user.num("following_count")?.toLong(),
-    mediaCount = user.num("media_count")?.toLong() ?: user.num("all_media_count")?.toLong(),
-    isPrivate = isPrivate,
-    isVerified = user.opt("is_verified") == true,
-    hasStory = latestReel != null && latestReel > 0,
-    highlights = highlights,
-    pageId = user.str("id").ifEmpty { user.str("pk") },
-    userId = user.str("pk").ifEmpty { user.str("id") },
+    username = user.str("username").lowercase(), fullName = user.str("full_name").take(512),
+    biography = user.str("biography").take(4096), profilePicUrl = user.media("profile_pic_url_hd", "profile_pic_url"),
+    followers = user.number("follower_count"), following = user.number("following_count"),
+    mediaCount = user.number("media_count") ?: user.number("all_media_count"),
+    visibility = visibility, isVerified = user.opt("is_verified") == true, storyStatus = storyHint(visibility, latest, nowMs),
+    highlights = highlights.values.toList(), pageId = user.id("id") ?: user.id("pk").orEmpty(),
+    userId = user.id("pk") ?: user.id("id").orEmpty(), highlightsPartial = partial, latestStory = latest,
   )
 }
 
 private fun mediaKind(node: JSONObject): MediaKind {
-  val typename = node.str("__typename")
-  val product = node.str("product_type")
-  val mediaType = node.num("media_type")?.toInt()
-  val carouselCount = node.num("carousel_media_count")?.toInt()
-  val carouselArr = node.arr("carousel_media")
-  if (
-    typename.contains("Carousel") || typename.contains("Sidecar") ||
-    (carouselCount != null && carouselCount > 1) ||
-    (carouselArr != null && carouselArr.length() > 1)
-  ) {
-    return MediaKind.CAROUSEL
+  val name = node.str("__typename")
+  val type = node.number("media_type")
+  return when {
+    name.contains("Carousel") || name.contains("Sidecar") || type == 8L || node.has("carousel_media") ||
+      (node.number("carousel_media_count") ?: 0) > 1 -> MediaKind.CAROUSEL
+    node.str("product_type") in setOf("clips", "reels") -> MediaKind.REEL
+    type == 2L || name.contains("Video") || node.has("video_url") || node.has("video_versions") -> MediaKind.VIDEO
+    else -> MediaKind.IMAGE
   }
-  if (product == "clips" || product == "reels" || mediaType == 2 || typename.contains("Video")) {
-    return if (product == "clips" || product == "reels") MediaKind.REEL else MediaKind.VIDEO
-  }
-  return MediaKind.IMAGE
 }
 
-private fun stpOf(url: String): String =
-  Regex("""[?&]stp=([^&]+)""").find(url)?.groupValues?.getOrNull(1) ?: ""
-
-/** Width lives in the `stp` size segment when the field is absent; null means original rendition. */
+private fun stpOf(url: String) = Regex("""[?&]stp=([^&]+)""").find(url)?.groupValues?.get(1).orEmpty()
 fun candidateWidth(url: String, explicit: Double?): Int? {
-  if (explicit != null && explicit.isFinite()) return explicit.toInt()
-  val m = Regex("""(\d{2,5})x\d{2,5}""").find(stpOf(url))
-  return m?.groupValues?.getOrNull(1)?.toIntOrNull()
+  if (explicit != null) return explicit.toInt().takeIf { it in 1..16384 && it.toDouble() == explicit }
+  return Regex("""(\d{2,5})x\d{2,5}""").find(stpOf(url))?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 1..16384 }
 }
-
-private fun isCropVariant(url: String): Boolean = stpOf(url).startsWith("c") && stpOf(url).length > 1 && stpOf(url)[1].isDigit()
 
 private data class Candidate(val url: String, val width: Int?, val height: Int?)
 
-private fun toCandidates(list: JSONArray?): List<Candidate> {
-  if (list == null) return emptyList()
-  val out = mutableListOf<Candidate>()
-  for (i in 0 until list.length()) {
-    val c = list.optJSONObject(i) ?: continue
-    val url = c.str("url")
-    if (url.isEmpty()) continue
-    out.add(
-      Candidate(
-        url = url,
-        width = c.num("width")?.toInt() ?: candidateWidth(url, null),
-        height = c.num("height")?.toInt(),
-      ),
-    )
-  }
-  return out
+private fun candidate(list: JSONArray?, tile: Boolean): Candidate? {
+  if (list == null) return null
+  return (0 until minOf(list.length(), 64)).mapNotNull { i ->
+    val c = list.optJSONObject(i) ?: return@mapNotNull null
+    val url = c.media("url").ifEmpty { return@mapNotNull null }
+    val width = if (c.has("width")) c.number("width")?.takeIf { it in 1..16384 }?.toInt() else candidateWidth(url, null)
+    val height = c.number("height")?.takeIf { it in 1..16384 }?.toInt()
+    if (c.has("width") && width == null || c.has("height") && height == null) return@mapNotNull null
+    Candidate(url, width, height)
+  }.maxWithOrNull(compareBy<Candidate> {
+    val width = it.width
+    val target = if (tile) 360 else 1080
+    when {
+      !tile && width == null && stpOf(it.url).startsWith("dst-") -> 50_000
+      width == null -> -1
+      width >= target -> 20_000 - width
+      else -> width
+    }
+  }.thenBy { !Regex("^c[0-9]").containsMatchIn(stpOf(it.url)) })
 }
 
-private fun pickLargest(cands: List<Candidate>): Candidate? {
-  if (cands.isEmpty()) return null
-  fun rank(c: Candidate): Double = c.width?.toDouble() ?: Double.POSITIVE_INFINITY
-  return cands.reduce { best, cand ->
-    val cw = rank(cand)
-    val bw = rank(best)
-    if (cw > bw || (cw == bw && isCropVariant(best.url) && !isCropVariant(cand.url))) cand else best
-  }
+private fun JSONObject.code(): String? {
+  val code = str("code").ifEmpty { str("shortcode") }
+  if (has("code") && str("code") != code || has("shortcode") && str("shortcode") != code) return null
+  return code.takeIf(CODE_RE::matches)
 }
 
-private fun deepThumbnail(node: JSONObject): String {
-  val direct = node.str("display_uri").ifEmpty { node.str("display_url") }.ifEmpty { node.str("thumbnail_url") }
-  if (direct.isNotEmpty()) return direct
-  val images = node.obj("image_versions2") ?: return ""
-  val cands = toCandidates(images.arr("candidates"))
-  val sized = cands.filter { it.width != null }.sortedBy { it.width }
-  val pool = sized.ifEmpty { cands }
-  return pool.getOrNull(pool.size / 2)?.url ?: ""
-}
-
-private val CODE_RE = Regex("^[A-Za-z0-9_-]{1,64}$")
+fun permalink(kind: MediaKind, code: String) = "https://www.instagram.com/${if (kind == MediaKind.REEL) "reel" else "p"}/$code/"
 
 fun toMediaSummary(rawNode: Any?): MediaSummary? {
   val obj = rawNode as? JSONObject ?: return null
   val node = obj.obj("media") ?: obj
-  val code = node.str("code").ifEmpty { node.str("shortcode") }
-  val thumb = deepThumbnail(node)
-  if (!CODE_RE.matches(code) || thumb.isEmpty()) return null
+  val code = node.code() ?: return null
   val kind = mediaKind(node)
-  return MediaSummary(
-    code = code,
-    kind = kind,
-    thumbnailUrl = thumb,
-    permalink = if (kind == MediaKind.REEL) "https://www.instagram.com/reel/$code/" else "https://www.instagram.com/p/$code/",
-    takenAt = asUnixSeconds(node.num("taken_at")),
-    likeCount = node.num("like_count")?.toLong(),
-    commentCount = node.num("comment_count")?.toLong(),
-    carouselCount = node.num("carousel_media_count")?.toLong(),
-  )
+  val thumbnail = candidate(node.obj("image_versions2").arr("candidates"), true)?.url
+    ?: node.media("display_uri", "display_url", "thumbnail_url")
+  return MediaSummary(code, kind, thumbnail, permalink(kind, code), node.time("taken_at"),
+    node.number("like_count"), node.number("comment_count"), node.number("carousel_media_count"))
 }
 
 fun toPage(connection: JSONObject?): PageDTO {
-  if (connection == null) return PageDTO(emptyList(), null, false, partial = true)
-  val edges = connection.arr("edges") ?: return PageDTO(emptyList(), null, false, partial = true)
-  val items = mutableListOf<MediaSummary>()
-  val limit = minOf(edges.length(), 100)
-  for (i in 0 until limit) {
-    val edge = edges.optJSONObject(i) ?: continue
-    toMediaSummary(edge.optJSONObject("node"))?.let { items.add(it) }
+  val edges = connection.arr("edges") ?: return PageDTO(emptyList(), null, Continuation.UNKNOWN, true)
+  val items = linkedMapOf<String, MediaSummary>()
+  val count = minOf(edges.length(), 100)
+  var rejected = edges.length() - count
+  for (i in 0 until count) {
+    val item = toMediaSummary(edges.optJSONObject(i).obj("node"))
+    if (item == null) rejected++ else items.putIfAbsent(item.code, item)
   }
-  val pageInfo = connection.obj("page_info")
-  val cursorRaw = pageInfo?.str("end_cursor") ?: ""
-  val endCursor = cursorRaw.ifEmpty { null }
-  val hasNext = pageInfo?.opt("has_next_page") == true && endCursor != null
-  return PageDTO(items, endCursor, hasNext, partial = false)
-}
-
-fun timelineConnection(datas: List<JSONObject>, user: JSONObject): JSONObject? =
-  findConnection(datas, user, "polaris_ordered_timeline_connection")
-
-private fun imageItem(node: JSONObject): MediaItemDTO? {
-  val cand = node.obj("image_versions2")?.let { pickLargest(toCandidates(it.arr("candidates"))) }
-  if (cand != null) return MediaItemDTO("image", cand.url, cand.width, cand.height)
-  val direct = node.str("display_uri").ifEmpty { node.str("display_url") }
-  if (direct.isNotEmpty()) return MediaItemDTO("image", direct, null, null)
-  return null
-}
-
-private fun videoItem(node: JSONObject): MediaItemDTO? {
-  val cand = pickLargest(toCandidates(node.arr("video_versions")))
-  if (cand != null) return MediaItemDTO("video", cand.url, cand.width, cand.height)
-  val direct = node.str("video_url")
-  if (direct.isNotEmpty()) return MediaItemDTO("video", direct, null, null)
-  return null
-}
-
-/** Normalise items from the mobile reels_media payload. Never throws. */
-fun iphoneStoryItems(payload: Any?, reelId: String): List<StoryItemDTO> {
-  val root = payload as? JSONObject ?: return emptyList()
-  val reel = root.obj("reels")?.obj(reelId) ?: return emptyList()
-  val items = reel.arr("items") ?: return emptyList()
-  val out = mutableListOf<StoryItemDTO>()
-  val limit = minOf(items.length(), 100)
-  for (i in 0 until limit) {
-    val raw = items.optJSONObject(i) ?: continue
-    val mt = raw.num("media_type")?.toInt()
-    val best = if (mt == 1) (imageItem(raw) ?: videoItem(raw)) else (videoItem(raw) ?: imageItem(raw))
-    if (best != null) out.add(StoryItemDTO(best.type, best.url, asUnixSeconds(raw.num("taken_at"))))
+  val info = connection.obj("page_info")
+  val next = info?.opt("has_next_page")
+  val cursor = info.str("end_cursor").takeIf { next == true && validCursor(it) && edges.length() <= count }
+  val continuation = when {
+    cursor != null -> Continuation.MORE
+    next == false && edges.length() == count -> Continuation.END
+    else -> Continuation.UNKNOWN
   }
-  return out
+  val partial = continuation == Continuation.UNKNOWN || rejected > 0 || items.values.any { it.thumbnailUrl.isBlank() }
+  return PageDTO(items.values.toList(), cursor, continuation, partial, rejected)
 }
 
-fun findMediaObject(datas: List<JSONObject>): JSONObject? = findMediaObject(datas, null)
+private val missing = MediaItemDTO("missing", "", null, null)
+private fun item(node: JSONObject?): MediaItemDTO {
+  if (node == null) return missing
+  val image = candidate(node.obj("image_versions2").arr("candidates"), false)
+  val poster = image?.url ?: node.media("display_uri", "display_url", "thumbnail_url")
+  val video = candidate(node.arr("video_versions"), false)
+  val src = video?.url ?: node.media("video_url")
+  if (src.isNotBlank()) return MediaItemDTO("video", src, video?.width, video?.height, poster)
+  if (poster.isBlank()) return missing
+  val type = if (mediaKind(node) in listOf(MediaKind.VIDEO, MediaKind.REEL)) "poster" else "image"
+  return MediaItemDTO(type, poster, image?.width, image?.height)
+}
 
-fun findMediaObject(datas: List<JSONObject>, expectedCode: String?): JSONObject? {
-  fun isMedia(o: JSONObject): Boolean =
-    o.str("code").isNotEmpty() &&
-      (o.has("__typename") || o.has("media_type")) &&
-      (o.has("display_uri") || o.has("image_versions2") || o.has("carousel_media"))
+fun storyCollection(payload: JSONObject, reelId: String, ownerId: String? = null): StoryCollection {
+  val unavailable = StoryCollection(Availability.UNAVAILABLE)
+  if (payload.has("error") || payload.has("errors") || payload.has("status") && payload.opt("status") != "ok") return unavailable
+  val reel = payload.obj("reels").obj(reelId) ?: return unavailable
+  if (reel.has("id") && reel.opt("id")?.toString() != reelId) return unavailable
+  val owner = reel.obj("user")
+  if (ownerId != null && owner != null && ownerId != (owner.id("pk") ?: owner.id("id"))) return unavailable
+  if (owner?.has("is_private") == true && visibility(owner.opt("is_private")) != Visibility.PUBLIC) return unavailable
+  val items = reel.arr("items") ?: return unavailable
+  if (items.length() == 0) return StoryCollection(Availability.EMPTY)
+  val out = (0 until minOf(100, items.length())).map { index ->
+    val raw = items.optJSONObject(index)
+    val best = item(raw)
+    StoryItemDTO(best.type, best.url, raw?.time("taken_at"), best.poster)
+  }
+  val status = if (out.any { it.type == "image" || it.type == "video" }) Availability.AVAILABLE else Availability.UNSUPPORTED
+  return StoryCollection(status, out, items.length() > 100 || out.any { it.type == "missing" || it.type == "poster" })
+}
 
-  var firstMatch: JSONObject? = null
-  fun visit(o: Any?, depth: Int): JSONObject? {
-    if (depth > 32) return null
-    return when (o) {
-      is JSONArray -> {
-        for (i in 0 until o.length()) {
-          val found = visit(o.opt(i), depth + 1)
-          if (found != null) return found
-        }
-        null
-      }
-      is JSONObject -> {
-        if (isMedia(o)) {
-          if (expectedCode != null && (o.str("code") == expectedCode || o.str("shortcode") == expectedCode)) return o
-          if (firstMatch == null) firstMatch = o
-          if (expectedCode == null) return o
-        }
-        val keys = o.keys()
-        while (keys.hasNext()) {
-          val found = visit(o.opt(keys.next()), depth + 1)
-          if (found != null) return found
-        }
-        null
-      }
-      else -> null
+fun findMediaObject(datas: List<JSONObject>, expectedCode: String): JSONObject? {
+  var best: JSONObject? = null
+  var score = -1
+  val walk = Walk()
+  for (data in datas) walk.visit(data, { node ->
+    if (node.code() == expectedCode) {
+      val detail = toMediaDetail(node)
+      val rank = detail.items.count { it.playable } * 100 + detail.items.count { it.type != "missing" }
+      if (rank > score && rank > 0) { score = rank; best = node }
     }
-  }
-  for (d in datas) {
-    val found = visit(d, 0)
-    if (found != null) return found
-  }
-  return if (expectedCode == null) firstMatch else null
+  })
+  return best.takeUnless { walk.exhausted }
 }
 
 fun toMediaDetail(node: JSONObject): MediaDetailDTO {
   val kind = mediaKind(node)
-  val items = mutableListOf<MediaItemDTO>()
   val carousel = node.arr("carousel_media")
-  if (carousel != null) {
-    val limit = minOf(carousel.length(), 50)
-    for (i in 0 until limit) {
-      val child = carousel.optJSONObject(i) ?: continue
-      val item = videoItem(child) ?: imageItem(child)
-      if (item != null) items.add(item)
-    }
-  }
-  if (items.isEmpty()) {
-    val single = videoItem(node) ?: imageItem(node)
-    if (single != null) items.add(single)
-  }
-  val captionRaw = node.opt("caption")
-  val caption =
-    when (captionRaw) {
-      is String -> captionRaw
-      is JSONObject -> captionRaw.str("text")
-      else -> ""
-    }
-  return MediaDetailDTO(
-    code = node.str("code").ifEmpty { node.str("shortcode") },
-    kind = kind,
-    caption = caption,
-    likeCount = node.num("like_count")?.toLong(),
-    commentCount = node.num("comment_count")?.toLong(),
-    takenAt = asUnixSeconds(node.num("taken_at")),
-    items = items,
-  )
+  val total = if (kind == MediaKind.CAROUSEL)
+    maxOf(1L, node.number("carousel_media_count") ?: 0, (carousel?.length() ?: 0).toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    else 1
+  val items = if (kind == MediaKind.CAROUSEL)
+    List(minOf(50, total)) { if (carousel == null && it == 0) item(node) else item(carousel?.optJSONObject(it)) } else listOf(item(node))
+  val missingCount = total - items.count { it.playable }
+  val author = node.obj("user") ?: node.obj("owner")
+  return MediaDetailDTO(node.code().orEmpty(), kind, node.str("caption").ifEmpty { node.obj("caption").str("text") }.take(16_384),
+    node.number("like_count"), node.number("comment_count"), node.time("taken_at"), items,
+    missingCount > 0 || (kind == MediaKind.CAROUSEL && carousel == null), missingCount, author?.id("pk") ?: author?.id("id"))
 }

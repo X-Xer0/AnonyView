@@ -1,26 +1,22 @@
 {
+  "extends": "./tsconfig.base.json",
   "compilerOptions": {
-    "target": "ES2023",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "lib": ["ES2023"],
-    "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "noImplicitOverride": true,
-    "exactOptionalPropertyTypes": true,
-    "forceConsistentCasingInFileNames": true,
-    "skipLibCheck": true,
-    "esModuleInterop": true,
-    "resolveJsonModule": true,
-    "isolatedModules": true,
-    "noEmit": true,
-    "types": ["node"]
+    "lib": [
+      "ES2023"
+    ],
+    "types": [
+      "node"
+    ],
+    "noEmit": true
   },
   "include": [
     "shared/**/*.ts",
     "domain/**/*.ts",
     "infra/**/*.ts",
-    "server/**/*.ts"
-  ],
-  "exclude": ["node_modules", "dist-ui", ".cache", "ui"]
+    "server/**/*.ts",
+    "tests/**/*.ts",
+    "vitest.config.ts"
+  ]
 }

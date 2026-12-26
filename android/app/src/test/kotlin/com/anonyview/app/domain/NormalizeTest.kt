@@ -43,7 +43,7 @@ class NormalizeTest {
   }
 
   @Test fun profileMapping() {
-    val profile = toProfile(mergeUserBlocks(listOf(userBlock), "nasa"))
+    val profile = toProfile(mergeUserBlocks(listOf(userBlock), "nasa"), 1796837770000L)
     assertEquals("nasa", profile.username)
     assertEquals(1000L, profile.followers)
     assertTrue(profile.hasStory)
@@ -58,6 +58,7 @@ class NormalizeTest {
         JSONObject(
           """{"pk":"123","username":"someone","follower_count":"4500","is_private":1,"profile_pic_url":"https://scontent.cdninstagram.com/sd.jpg","profile_pic_url_hd":"https://scontent.cdninstagram.com/hd.jpg"}""",
         ),
+        1796837770000L,
       )
     assertEquals("123", profile.pageId)
     assertEquals(4500L, profile.followers)
@@ -71,7 +72,8 @@ class NormalizeTest {
         .put("edges", JSONArray().put(JSONObject().put("node", timelineNode)).put(JSONObject().put("node", reelNode)).put(JSONObject().put("node", JSONObject().put("code", "NOPE"))))
         .put("page_info", JSONObject().put("end_cursor", "CURSOR1").put("has_next_page", true))
     val page = toPage(conn)
-    assertEquals(2, page.items.size)
+    assertEquals(3, page.items.size)
+    assertTrue(page.partial)
     assertEquals(MediaKind.IMAGE, page.items[0].kind)
     assertEquals(MediaKind.REEL, page.items[1].kind)
     assertEquals("CURSOR1", page.endCursor)
@@ -137,7 +139,7 @@ class NormalizeTest {
       JSONObject(
         """{"reels":{"highlight:42":{"items":[{"pk":"1","media_type":2,"taken_at":1760000000,"image_versions2":{"candidates":[{"url":"https://scontent.cdninstagram.com/p.jpg","width":640,"height":1136}]},"video_versions":[{"url":"https://scontent.cdninstagram.com/v.mp4","width":720,"height":1280}]},{"pk":"2","media_type":1,"taken_at":1760000100,"image_versions2":{"candidates":[{"url":"https://scontent.cdninstagram.com/i.jpg","width":1080,"height":1920}]}}]}}}""",
       )
-    val items = iphoneStoryItems(payload, "highlight:42")
+    val items = storyCollection(payload, "highlight:42").items
     assertEquals(2, items.size)
     assertEquals("video", items[0].type)
     assertEquals("image", items[1].type)
@@ -147,7 +149,7 @@ class NormalizeTest {
     val seeds = listOf(timelineNode, reelNode, userBlock, JSONObject(), JSONObject("""{"a":[null]}"""))
     for (s in seeds) {
       toMediaDetail(s)
-      toProfile(s)
+      toProfile(s, 1796837770000L)
       toPage(s)
       extractPageData("""<script type="application/json">${s}</script>""")
     }

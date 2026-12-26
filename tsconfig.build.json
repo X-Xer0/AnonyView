@@ -1,23 +1,19 @@
 {
+  "extends": "./tsconfig.json",
   "compilerOptions": {
-    "target": "ES2023",
-    "module": "NodeNext",
-    "moduleResolution": "NodeNext",
-    "lib": ["ES2023"],
-    "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "noImplicitOverride": true,
-    "exactOptionalPropertyTypes": true,
-    "forceConsistentCasingInFileNames": true,
-    "skipLibCheck": true,
-    "isolatedModules": true,
-    "esModuleInterop": true,
-    "resolveJsonModule": true,
-    "isolatedModules": true,
-    "outDir": "dist-server",
     "rootDir": ".",
-    "types": ["node"]
+    "outDir": "dist-server",
+    "noEmit": false
   },
-  "include": ["shared/**/*.ts", "domain/**/*.ts", "infra/**/*.ts", "server/**/*.ts"],
-  "exclude": ["node_modules", "ui", "dist-ui", "dist-server", "**/*.test.ts"]
+  "include": [
+    "shared/**/*.ts",
+    "domain/**/*.ts",
+    "infra/**/*.ts",
+    "server/**/*.ts"
+  ],
+  "exclude": [
+    "**/*.test.*",
+    "**/*.spec.*",
+    "**/__tests__/**"
+  ]
 }

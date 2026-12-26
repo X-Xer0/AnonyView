@@ -12,9 +12,14 @@ export interface ProfileDTO {
   followers: number | null;
   following: number | null;
   mediaCount: number | null;
+  visibility: "public" | "private" | "unknown";
+  storyStatus: "reported" | "absent" | "unknown";
+  highlightsPartial: boolean;
+  /** True whenever dependent media must stay hidden, including unknown visibility. */
   isPrivate: boolean;
   isVerified: boolean;
   hasStory: boolean;
+  latestStory?: number | null;
   highlights: HighlightDTO[];
   pageId: string;
   userId: string;
@@ -35,7 +40,7 @@ export interface MediaSummary {
 }
 
 export interface MediaItemDTO {
-  type: "image" | "video";
+  type: "image" | "video" | "poster" | "missing";
   url: string;
   width: number | null;
   height: number | null;
@@ -49,24 +54,50 @@ export interface MediaDetailDTO {
   commentCount: number | null;
   takenAt: number | null;
   items: MediaItemDTO[];
+  partial: boolean;
+  missingCount: number;
 }
 
 export interface PageDTO {
   items: MediaSummary[];
   endCursor: string | null;
   hasNextPage: boolean;
+  continuation: "more" | "end" | "unknown" | "denied";
+  rejected: number;
   partial: boolean;
 }
 
 export interface StoryItemDTO {
-  type: "image" | "video";
+  type: "image" | "video" | "poster" | "missing";
   url: string;
   takenAt: number | null;
 }
 
-export type StoryResultDTO =
-  | { available: true; items: StoryItemDTO[] }
-  | { available: false; reason: string };
+export interface Provenance {
+  source: "live" | "cache" | "fixture";
+  fetchedAt: number;
+  stale: boolean;
+}
+
+export interface PostResponseDTO extends Provenance {
+  post: MediaDetailDTO;
+}
+
+export type StoryContent =
+  | { available: true; items: StoryItemDTO[]; partial: boolean }
+  | { available: false; code: "empty" | "unsupported"; reason: string; partial: boolean };
+
+export type StoryResultDTO = Provenance & StoryContent;
+
+export interface RecentDTO {
+  usernames: string[];
+  enabled: boolean;
+  revision: number;
+}
+
+export type FailureCode = "not_found" | "login_required" | "denied" | "owner_changed" |
+  "rate_limited" | "network" | "timeout" | "temporary" | "unsupported" | "bad_response" |
+  "aborted" | "invalid_input" | "server_error" | "forbidden";
 
 export type TabName = "posts" | "reels" | "tagged";
 
@@ -74,6 +105,8 @@ export interface ProfileResponseDTO {
   profile: ProfileDTO;
   tab: TabName;
   page: PageDTO;
+  profileMeta: Provenance;
+  pageMeta: Provenance;
   source: "live" | "cache" | "fixture";
   stale: boolean;
 }

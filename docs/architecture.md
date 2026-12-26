@@ -1,21 +1,98 @@
-# Architecture
+# AnonyView data flow
 
-Directories are the boundaries. The checker in `scripts/check-boundaries.mjs` enforces them.
+## Public deployment
 
-- `shared/` — DTOs and the single input parser (`shared/input.ts`). The only import path between server and UI; `shared/` itself imports nothing outside `shared/`.
-- `domain/` — pure logic: username/URL parsing (re-exported from `shared/input.ts`), embedded-payload extraction, normalisation. No I/O, no framework imports.
-- `infra/` — all Instagram network access, the paced scheduler, the disk cache, and the CDN media proxy fetch.
-- `server/` — Hono routes on loopback. Parses input with `domain/`, reads with `infra/`, maps errors to JSON (no upstream text leaks). Serves the built UI.
-- `ui/` — React interface. Talks to the server over `/api` only.
+GitHub Pages serves a static React bundle under `/AnonyView/`. Hash routes
+keep viewer positions and usernames out of document requests. Browser history
+can still include those fragments. The hosted bundle uses one fixed HTTPS API.
+The server accepts the configured Pages origin for browser calls. CORS controls
+browser access, it does not authenticate users. The API is intentionally public.
 
-## Fetch tiers
+A lookup sends the permitted resource path in the body of `POST /api/read`.
+The gateway accepts at most 4 KiB and routes only profile, post, story and
+highlight requests. It forwards no visitor headers, cookies or credentials.
+There is no hosted history endpoint. The browser stores an ordered, validated
+list in `anonyview.recent.v1` in localStorage, per origin and browser profile.
+Other pages on the same GitHub Pages origin share that storage boundary. No
+request is made to synchronize the list. Private browsing and blocked storage
+may prevent it from surviving a reload. Web Locks serialize updates where
+available. A revision prevents a late completion from undoing a clear.
 
-1. Local disk cache (`.cache/`, short TTLs, stale-on-error for transient failures only — never after a login wall). Writes are atomic; synthetic fallback pages are never cached.
-2. One logged-out profile page request with navigation headers. The embedded JSON carries the profile, first posts, and highlight covers. The returned username must match the requested one.
-3. One logged-out `/reel/<code>/` page request per post/reel for full media (video versions, carousel children, caption, counts). The media object must match the requested code.
-4. `api/graphql` doc_id pagination for posts and the reels tab. Best-effort: failures return the first page or a partial page, uncached. A homepage fetch mints short-lived anonymous web tokens (memory only, singleflight, invalidated on 429) for GraphQL and tier 5.
-5. Stories and highlight items via the mobile `reels_media` route with anonymous tokens. Highlights usually work logged-out; live stories often return empty and the UI says so honestly.
+One process serves all visitors. At most 12 metadata actions are outstanding,
+with a shared burst of 18 admissions refilling at one per second. At most
+128 public response records or 8 MiB are retained in RAM. Expiry is checked
+on access and insertion, with a five-minute ceiling. No disk cache, visitor
+identifier, analytics or stale fallback is used in hosted mode. A cache hit and
+last-check time can reveal that a public resource was fetched recently. Do
+not treat this as an anonymity service. GitHub, Railway and Instagram can
+observe their respective network traffic. The free service can sleep or stop
+at its shared resource allowance.
 
-All Instagram calls are serialized and spaced ≥700 ms apart by `infra/scheduler.ts` (bounded queue, duplicate in-flight work joined, client aborts propagated). Response bodies are size-capped; redirects are followed only within `instagram.com`.
+Media requests use `GET /api/media?handle=…` with a short-lived random reference
+issued for a known response, valid up to five minutes. The host accepts no
+arbitrary target URL. Treat references as temporary bearer links. Metadata
+still contains CDN links in memory. Cache headers prevent browser HTTP storage.
+Media admission has a separate burst of 90, replenished at four per second.
+The transfer pool has four active slots, a bounded waiting list, header and
+idle deadlines, validated redirects, ranges and content types. Hosted responses
+are limited to 32 MiB per transfer. No permanent copy of a media stream is made.
 
-Media streams through `GET /api/media` from allowlisted CDN hosts (`*.cdninstagram.com`, `*.fbcdn.net`, HTTPS, default port, no URL credentials). Every redirect hop is revalidated against the same allowlist. Signed links expire, so the browser never loads them directly. In fixture mode the proxy serves a labelled placeholder SVG instead of touching the CDN.
+## Lookup policy on both platforms
+
+1. Metadata dispatches, including redirects and anonymous token bootstrap, use
+   the shared scheduler on each process or Android app. The minimum spacing
+   remains 700 ms. Cancellation detaches one listener, and the last listener
+   can cancel transport. Cooldowns apply across operations. A short throttle
+   may retry once within the deadline. Login and denial never retry.
+2. Only exact HTTPS origins and validated public media hosts are supported.
+   Public HTML uses the existing document headers and two display preferences.
+   Bootstrap accepts only temporary anonymous request values in memory. No
+   Instagram login, session cookie, visitor identity or password is captured.
+3. Media has separate concurrency limits. On Android Coil and Media3 share the
+   guarded OkHttp transport. Video and still timers follow visibility. Only
+   the selected item owns playback.
+4. Access requires an exact identity and confirmed visibility. Unknown and
+   private results stop dependent loading. A profile change, removal or denial
+   invalidates dependent data. Reopening can reuse a verified cached result.
+   An explicit refresh goes through the same rate gate. A post URL without
+   verified owner context cannot use a stale post.
+5. A successful page commits once. A failed page keeps its cursor for manual
+   retry. Unknown continuation, repeated cursors and no progress stop automatic
+   loading. A verified end is distinct from partial data. Story results
+   distinguish verified empty, unsupported media and a failed request.
+
+| Resource | Freshness in local mode |
+|---|---|
+| Public profile | 5 minutes |
+| Feed page | 2 minutes |
+| Owner-bound post or highlight | 10 minutes |
+| Story or verified missing profile | 1 minute |
+
+Local transient recovery for verified matching data lasts up to 24 hours,
+or 15 minutes for a story whose items have not expired. A stale item carries
+its own fetch time. Clearing visits does not erase content caches. The local
+web cache has a 64 MiB budget and Android uses 32 MiB with a 512-record cap.
+The web history retains eight handles for one day. Android retains eight until
+cleared or disabled. No interface provides guaranteed availability.
+
+## Configuration
+
+`PORT` defaults to 8787. `DRIVE_PORT` defaults to 8799. Set only decimal
+integers from 1 through 65535 without signs, whitespace or leading zeros.
+Vite listens on 127.0.0.1 port 5173. The local API binds only to 127.0.0.1.
+Only the hosted container sets `ANONYVIEW_HOSTED=1` and binds to all interfaces.
+`ANONYVIEW_DEV=1` permits the precise Vite origin. `ANONYVIEW_FIXTURE=1`
+selects local synthetic routes and a separate cache. Hosted mode rejects
+fixture or development mode. `ANONYVIEW_NO_LISTEN=1` is for in-process tests.
+The driver owns `ANONYVIEW_RUN`. Never put a real secret in any of these settings.
+`ANONYVIEW_DEBUG_PAGE=1` enables aggregate parser and timing diagnostics.
+
+## Layout
+
+- `shared/` contains pure parsers, contracts and response validators.
+- `domain/` normalizes untrusted shapes without network access.
+- `infra/` contains the scheduler, transports and local or ephemeral cache.
+- `server/` adapts Hono to ViewerService and the selected gateway.
+- `ui/` contains the browser client and components.
+- `android/app/src/main/` contains independent Kotlin equivalents.
+- `tests/fixtures/contract-v1.json` is shared across the normalization tests.

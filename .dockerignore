@@ -1,0 +1,14 @@
+*
+!package.json
+!package-lock.json
+!.npmrc
+!tsconfig*.json
+!scripts/
+scripts/*
+!scripts/build-server.mjs
+!shared/
+!domain/
+!infra/
+!server/
+**/*.test.*
+**/*.spec.*

@@ -7,8 +7,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 /**
- * Deliberately small scale (skill guidance: ≤4 sizes in practice, hierarchy via weight/opacity):
- * 20sp headings/usernames, 16sp emphasized body, 14sp body, 12sp labels/captions-meta.
+ * Type roles at the default font scale (all use sp).
+ * 28 display, 20 headline, 16 title and body, 14 body and actions, 12 captions, 11 small labels.
  */
 val AppTypography =
   Typography(

@@ -1,7 +1,8 @@
 export TZ := UTC
 export LC_ALL := C.UTF-8
 # Repo-local npm cache (not shared /tmp): predictable shared tmp dirs are a local tampering surface.
-NPM := npm_config_cache=$(CURDIR)/.npm-cache npm
+export npm_config_cache := $(CURDIR)/.npm-cache
+NPM := npm
 PORT ?= 8787
 export PORT
 
@@ -30,6 +31,8 @@ verify:
 	npm run check:boundaries
 	npm test
 	npm run build
+	npm run build:pages
+	npm run test:driver
 	@echo "VERIFY PASS"
 
 verify-full:
@@ -51,5 +54,5 @@ audit:
 	npm audit --audit-level=high
 
 clean:
-	rm -rf dist-ui dist-server .cache .npm-cache
+	rm -rf dist-ui dist-server dist-pages .npm-cache
 	@echo "CLEAN done (source untouched)"

@@ -1,30 +1,34 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useState } from "react";
 
 interface Props {
-  /** Already-proxied URL (see mediaUrl) or "" for none. */
+  /** A proxy URL or the empty string. */
   src: string;
   alt: string;
   className?: string;
-  style?: CSSProperties;
   loading?: "lazy" | "eager";
   onLoad?: () => void;
+  onError?: () => void;
 }
 
-/**
- * Image that never renders src="" (which browsers resolve to the page URL) and degrades to a
- * labelled placeholder when the CDN/proxy fails, instead of a broken-image glyph.
- */
-export function MediaImage({ src, alt, className, style, loading, onLoad }: Props) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    setFailed(false);
-  }, [src]);
-  if (src.length === 0 || failed) {
-    return alt.length > 0 ? (
-      <span className={`media-placeholder${className !== undefined ? ` ${className}` : ""}`} style={style} role="img" aria-label={alt} />
-    ) : (
-      <span className={`media-placeholder${className !== undefined ? ` ${className}` : ""}`} style={style} aria-hidden="true" />
+export function MediaImage({ src, alt, className, loading, onLoad, onError }: Props) {
+  const [failed, setFailed] = useState<string | null>(null);
+  if (!src || failed === src) {
+    return (
+      <span className={`media-placeholder ${className ?? ""}`} aria-hidden={!alt}
+        role={alt ? "img" : undefined} aria-label={alt ? `${alt} unavailable` : undefined}>
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="24" height="24" stroke="currentColor" fill="none" strokeWidth="1.5">
+          <rect x="3" y="4" width="18" height="16" rx="3" />
+          <circle cx="9" cy="9" r="1.5" />
+          <path d="M4 18l5-5 3 3 4-5 5 6" />
+        </svg>
+      </span>
     );
   }
-  return <img src={src} alt={alt} className={className} style={style} loading={loading} onError={() => setFailed(true)} onLoad={onLoad} />;
+  return (
+    <img key={src} crossOrigin="anonymous" referrerPolicy="no-referrer" src={src} alt={alt}
+      className={className} loading={loading} onLoad={onLoad} onError={() => {
+        setFailed(src);
+        onError?.();
+      }} />
+  );
 }

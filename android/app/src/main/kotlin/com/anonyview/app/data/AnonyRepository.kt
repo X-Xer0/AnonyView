@@ -1,237 +1,189 @@
 package com.anonyview.app.data
 
-import android.content.Context
-import com.anonyview.app.domain.MediaDetailDTO
-import com.anonyview.app.domain.PageDTO
-import com.anonyview.app.domain.ProfileDTO
-import com.anonyview.app.domain.StoryItemDTO
-import com.anonyview.app.domain.StoryResultDTO
-import com.anonyview.app.domain.TabName
-import com.anonyview.app.domain.findMediaObject
-import com.anonyview.app.domain.iphoneStoryItems
-import com.anonyview.app.domain.toMediaDetail
-import com.anonyview.app.domain.toProfile
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.withContext
-import org.json.JSONArray
+import com.anonyview.app.domain.*
+import kotlinx.coroutines.*
 import org.json.JSONObject
-import java.io.File
 
-data class ProfileCacheData(val profile: ProfileDTO, val firstPage: PageDTO)
+data class Resolved<T>(val value: T, val provenance: Provenance)
+data class FeedResult(val profile: Resolved<ProfileDTO>, val page: Resolved<PageDTO>?)
+private data class ProfileBundle(val profile: Resolved<ProfileDTO>, val embedded: PageDTO?)
+private fun Owner.prefix() = "owner:$username:$userId:$pageId:"
+private fun Owner.pageKey(tab: TabName, cursor: String?) =
+  "${prefix()}v1:$tab:" + if (cursor == null) "initial" else "after:$cursor"
 
-data class ResolvedProfile(val data: ProfileCacheData, val fetchedAt: Long, val servedFromCache: Boolean)
+private val transient = setOf(UpstreamErrorCode.TIMEOUT, UpstreamErrorCode.NETWORK,
+  UpstreamErrorCode.RATE_LIMITED, UpstreamErrorCode.UPSTREAM)
+private fun UpstreamException.transient() = code in transient
 
-data class ResolvedPage(val page: PageDTO, val fetchedAt: Long, val servedFromCache: Boolean)
-
-/**
- * Cache-aware repository mirroring server/index.ts semantics:
- * fresh TTLs, stale-on-transient-error (never after a login wall),
- * negative cache only for genuine 404s, synthetic fallbacks never cached.
- */
-class AnonyRepository(context: Context) {
-  private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private val gate = RateGate(appScope)
-  private val client = InstagramClient(gate)
-  private val cache = FileCache(File(context.cacheDir, "anonyview-cache"))
-  private val prefs = context.getSharedPreferences("anonyview", Context.MODE_PRIVATE)
-
-  private fun isFresh(fetchedAt: Long, ttl: Long) = System.currentTimeMillis() - fetchedAt < ttl
-  private fun isStaleUsable(fetchedAt: Long, staleMax: Long = TtlMs.STALE_MAX) =
-    System.currentTimeMillis() - fetchedAt < staleMax
-
-  private fun emptyPage() = PageDTO(emptyList(), null, false, partial = true)
-
-  private fun profileToCacheJson(data: ProfileCacheData): JSONObject =
-    JSONObject().apply {
-      put("profile", data.profile.toJson())
-      put("firstPage", data.firstPage.toJson())
-    }
-
-  private fun profileFromCacheJson(o: JSONObject?): ProfileCacheData? {
-    if (o == null) return null
-    val profile = profileFromJson(o.optJSONObject("profile")) ?: return null
-    val page = pageFromJson(o.optJSONObject("firstPage")) ?: return null
-    return ProfileCacheData(profile, page)
+/** No Android dependency. The application supplies a store, clock, dispatchers and a paced client. */
+class AnonyRepository(
+  private val client: InstagramClient,
+  private val cache: FileCache,
+  val history: History,
+  private val now: () -> Long = System::currentTimeMillis,
+  private val io: CoroutineDispatcher = Dispatchers.IO,
+  private val deadline: Long = 45_000L,
+) {
+  private suspend fun <T : Any> action(block: suspend () -> T): T = withContext(io) {
+    withTimeoutOrNull(deadline) { block() } ?: throw UpstreamException(UpstreamErrorCode.TIMEOUT)
   }
 
-  suspend fun resolveProfile(username: String): ResolvedProfile = withContext(Dispatchers.IO) {
-    val existing = cache.get("profile:$username")?.let { it.fetchedAt to profileFromCacheJson(it.data) }
-    val existingUsable = existing?.second?.let { existing.first to it }
-    if (existingUsable != null && isFresh(existingUsable.first, TtlMs.PROFILE)) {
-      return@withContext ResolvedProfile(existingUsable.second, existingUsable.first, servedFromCache = true)
+  // The shared gate waits for short cooldowns. A long deadline is shown for deliberate retry.
+  private suspend fun <T> fetch(block: suspend () -> T): T = try { block() }
+    catch (e: UpstreamException) {
+      if (e.code != UpstreamErrorCode.RATE_LIMITED || (e.retryAfterMs ?: 0) > RateGate.MAX_AUTO_WAIT_MS) throw e
+      currentCoroutineContext().ensureActive()
+      block()
     }
+
+  private fun <T> cached(key: String, ttl: Long, read: (JSONObject) -> T?): Resolved<T>? {
+    val entry = cache.get(key) ?: return null
+    val value = read(entry.data) ?: return null
+    val source = if (now() - entry.fetchedAt < ttl) Source.CACHE else Source.STALE
+    return Resolved(value, Provenance(entry.fetchedAt, source))
+  }
+  private fun <T> fresh(value: T) = Resolved(value, Provenance(now(), Source.NETWORK))
+
+  private fun forget(username: String, previousId: String?) {
+    cache.remove("profile:$username")
+    cache.removeOwner(username, previousId)
+  }
+
+  private suspend fun profile(username: String, force: Boolean = false): ProfileBundle {
+    val key = "profile:$username"
+    val negative = "missing:$username"
+    if (!force && cache.get(negative)?.let { now() - it.fetchedAt < TtlMs.NEGATIVE && it.data.opt("missing") == true } == true) {
+      throw UpstreamException(UpstreamErrorCode.NOT_FOUND)
+    }
+    val previous = cached(key, TtlMs.PROFILE) { profileFromJson(it, username, now()) }
+    if (previous != null && !previous.provenance.stale && !force) return ProfileBundle(previous, null)
     try {
-      val bundle = withRetryOnce(onRateLimited = { client.invalidateWebTokens() }) { client.getProfileBundle(username) }
-      var profile = toProfile(bundle.user)
-      if (profile.isPrivate && profile.highlights.isNotEmpty()) {
-        profile = profile.copy(highlights = emptyList())
+      val (profile, first) = fetch { client.profile(username) }
+      currentCoroutineContext().ensureActive()
+      cache.remove(negative)
+      if (profile.visibility != Visibility.PUBLIC || profile.owner != previous?.value?.owner) {
+        forget(username, previous?.value?.userId ?: profile.userId)
+      } else {
+        val removed = previous.value.highlights.map { it.id } - profile.highlights.map { it.id }.toSet()
+        removed.forEach { cache.remove("${profile.owner.prefix()}highlight:$it") }
       }
-      val data = ProfileCacheData(profile, if (profile.isPrivate) emptyPage() else client.firstPostsPage(bundle))
-      cache.setObject("profile:$username", profileToCacheJson(data))
-      saveRecent(username)
-      ResolvedProfile(data, System.currentTimeMillis(), servedFromCache = false)
+      if (profile.visibility != Visibility.UNKNOWN) cache.put(key, profile.toJson())
+      if (profile.visibility == Visibility.PUBLIC) {
+        val initial = profile.owner.pageKey(TabName.POSTS, null)
+        if (!first.partial) cache.put(initial, first.toJson()) else cache.remove(initial)
+      }
+      return ProfileBundle(fresh(profile), first)
     } catch (e: UpstreamException) {
-      if (existingUsable != null && isStaleUsable(existingUsable.first) && e.code != UpstreamErrorCode.LOGIN_REQUIRED) {
-        return@withContext ResolvedProfile(existingUsable.second, existingUsable.first, servedFromCache = true)
-      }
-      if (e.code == UpstreamErrorCode.NOT_FOUND) cache.setNegative(username, e.message ?: "Not found.")
+      if (e.transient() && previous != null) return ProfileBundle(previous.copy(
+        provenance = previous.provenance.copy(source = Source.STALE)), null)
+      if (!e.transient() && e.code != UpstreamErrorCode.BUSY) forget(username, previous?.value?.userId)
+      if (e.code == UpstreamErrorCode.NOT_FOUND) cache.put(negative, JSONObject().put("missing", true))
       throw e
     }
   }
 
-  fun cachedNegative(username: String): String? = cache.getNegative(username)
-
-  suspend fun pageForTab(username: String, data: ProfileCacheData, tab: TabName, after: String?): ResolvedPage =
-    withContext(Dispatchers.IO) {
-      if (data.profile.isPrivate) return@withContext ResolvedPage(emptyPage(), System.currentTimeMillis(), false)
-      if (tab == TabName.POSTS && after == null) {
-        if (data.firstPage.partial && data.firstPage.items.isEmpty() && Regex("""^\d{1,32}$""").matches(data.profile.pageId)) {
-          try {
-            val recovered = withRetryOnce(onRateLimited = { client.invalidateWebTokens() }) {
-              client.postsPage(data.profile.pageId, username, null)
-            }
-            if (!recovered.partial) {
-              cache.setObject("profile:$username", profileToCacheJson(ProfileCacheData(data.profile, recovered)))
-              return@withContext ResolvedPage(recovered, System.currentTimeMillis(), false)
-            }
-          } catch (e: Exception) {
-            if (e is kotlinx.coroutines.CancellationException) throw e
-            // fall through to the bundle page
-          }
-        }
-        return@withContext ResolvedPage(data.firstPage, System.currentTimeMillis(), false)
-      }
-
-      val pageKey = "page:$username:${tab.name.lowercase()}:${after ?: "first"}"
-      val cached = cache.get(pageKey)?.let { it.fetchedAt to pageFromJson(it.data) }
-      val cachedUsable = cached?.second?.let { cached.first to it }
-      if (cachedUsable != null && isFresh(cachedUsable.first, TtlMs.PAGE)) {
-        return@withContext ResolvedPage(cachedUsable.second, cachedUsable.first, servedFromCache = true)
-      }
-      try {
-        val page =
-          when (tab) {
-            TabName.POSTS -> withRetryOnce(onRateLimited = { client.invalidateWebTokens() }) { client.postsPage(data.profile.pageId, username, after) }
-            TabName.REELS -> withRetryOnce(onRateLimited = { client.invalidateWebTokens() }) { client.reelsPage(data.profile.userId, username, after) }
-            TabName.TAGGED -> throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "Tagged tab uses the legacy query hash, which logged-out sessions refuse.")
-          }
-        cache.setObject(pageKey, page.toJson())
-        ResolvedPage(page, System.currentTimeMillis(), servedFromCache = false)
-      } catch (e: Exception) {
-        if (e is kotlinx.coroutines.CancellationException) throw e
-        if (e is QueueFullException) throw e
-        if (cachedUsable != null && isStaleUsable(cachedUsable.first)) {
-          return@withContext ResolvedPage(cachedUsable.second.copy(partial = true), cachedUsable.first, servedFromCache = true)
-        }
-        if (tab == TabName.REELS) {
-          val fallback =
-            data.firstPage.items
-              .filter { it.kind == com.anonyview.app.domain.MediaKind.REEL || it.kind == com.anonyview.app.domain.MediaKind.VIDEO }
-              .map { if (it.kind == com.anonyview.app.domain.MediaKind.VIDEO) it.copy(kind = com.anonyview.app.domain.MediaKind.REEL) else it }
-          return@withContext ResolvedPage(PageDTO(fallback, null, false, partial = true), System.currentTimeMillis(), false)
-        }
-        ResolvedPage(emptyPage(), System.currentTimeMillis(), false)
-      }
-    }
-
-  suspend fun postDetail(code: String): MediaDetailDTO = withContext(Dispatchers.IO) {
-    val cached = cache.get("post2:$code")?.let { it.fetchedAt to mediaDetailFromJson(it.data) }
-    val cachedUsable = cached?.second?.let { cached.first to it }
-    if (cachedUsable != null && isFresh(cachedUsable.first, TtlMs.POST)) return@withContext cachedUsable.second
-    try {
-      val datas = withRetryOnce(onRateLimited = { client.invalidateWebTokens() }) { client.getPostData(code) }
-      val media = findMediaObject(datas, code) ?: throw UpstreamException(UpstreamErrorCode.NOT_FOUND, "That post contained no media. It may be private or removed.")
-      val detail = toMediaDetail(media)
-      if (detail.code != code) throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "That post page contained media for a different post.")
-      if (detail.items.isEmpty()) throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE, "That post contained no playable media in its page data.")
-      cache.setObject("post2:$code", detail.toJson())
-      detail
-    } catch (e: UpstreamException) {
-      if (cachedUsable != null && isStaleUsable(cachedUsable.first) && e.code != UpstreamErrorCode.LOGIN_REQUIRED) {
-        return@withContext cachedUsable.second
-      }
-      throw e
-    }
+  private fun verify(profile: ProfileDTO, expected: Owner) {
+    if (profile.owner != expected || profile.visibility == Visibility.UNKNOWN) throw UpstreamException(UpstreamErrorCode.UNKNOWN_OWNER)
+    if (profile.visibility != Visibility.PUBLIC) throw UpstreamException(UpstreamErrorCode.DENIED)
   }
 
-  private suspend fun reelsResult(
-    cacheKey: String,
-    reelId: String,
-    ttlMs: Long,
-    staleMaxMs: Long,
-    emptyReason: String,
-  ): StoryResultDTO = withContext(Dispatchers.IO) {
-    fun toResult(items: List<StoryItemDTO>): StoryResultDTO =
-      if (items.isNotEmpty()) StoryResultDTO.Available(items) else StoryResultDTO.Unavailable(emptyReason)
-
-    val cached = cache.getArray(cacheKey)?.let { it.fetchedAt to storyItemsFromJson(it.data) }
-    val cachedUsable = cached?.second?.let { cached.first to it }
-    if (cachedUsable != null && isFresh(cachedUsable.first, ttlMs)) return@withContext toResult(cachedUsable.second)
-    try {
-      val payload = withRetryOnce(onRateLimited = { client.invalidateWebTokens() }) { client.getReelsMedia(reelId) }
-      val items = iphoneStoryItems(payload, reelId)
-      if (items.isEmpty() && cachedUsable != null && cachedUsable.second.isNotEmpty() && isStaleUsable(cachedUsable.first, staleMaxMs)) {
-        return@withContext StoryResultDTO.Available(cachedUsable.second)
+  suspend fun feed(username: String, tab: TabName, expected: Owner? = null, cursor: String? = null, refresh: Boolean = false): FeedResult =
+    action {
+      if (tab == TabName.TAGGED) throw UpstreamException(UpstreamErrorCode.UNSUPPORTED)
+      require(assertValidUsername(username) == username && (cursor == null || expected != null && validCursor(cursor)))
+      val bundle = profile(username, refresh)
+      val owner = bundle.profile.value
+      if (expected != null) verify(owner, expected)
+      if (owner.visibility != Visibility.PUBLIC) return@action FeedResult(bundle.profile, null)
+      val key = owner.owner.pageKey(tab, cursor)
+      val first = if (cursor == null && tab == TabName.POSTS) bundle.embedded else null
+      if (first != null && !first.partial) return@action FeedResult(bundle.profile, fresh(first))
+      val previous = cached(key, TtlMs.PAGE, ::pageFromJson)
+      if (previous != null && (!previous.provenance.stale || bundle.profile.provenance.stale) && !refresh) {
+        return@action FeedResult(bundle.profile, previous)
       }
-      cache.setArray(cacheKey, storyItemsToJson(items))
-      toResult(items)
-    } catch (e: Exception) {
-      if (e is kotlinx.coroutines.CancellationException) throw e
-      if (cachedUsable != null && cachedUsable.second.isNotEmpty() && isStaleUsable(cachedUsable.first, staleMaxMs)) {
-        return@withContext StoryResultDTO.Available(cachedUsable.second)
-      }
-      val detail = (e as? UpstreamException)?.message ?: "Instagram did not return story items."
-      StoryResultDTO.Unavailable("$emptyReason ($detail)")
-    }
-  }
-
-  suspend fun story(username: String): StoryResultDTO {
-    val resolved =
+      if (bundle.profile.provenance.stale) throw UpstreamException(UpstreamErrorCode.NETWORK)
       try {
-        resolveProfile(username)
+        val page = fetch { client.page(owner.owner, tab, cursor) }
+        currentCoroutineContext().ensureActive()
+        if (!page.partial) cache.put(key, page.toJson())
+        val result = if (page.partial && page.items.isEmpty() && first != null) first else page
+        FeedResult(bundle.profile, fresh(result))
       } catch (e: UpstreamException) {
-        return StoryResultDTO.Unavailable("$STORY_EMPTY_REASON (${e.message})")
+        when {
+          e.code in setOf(UpstreamErrorCode.LOGIN_REQUIRED, UpstreamErrorCode.DENIED, UpstreamErrorCode.NOT_FOUND,
+            UpstreamErrorCode.UNKNOWN_OWNER) -> {
+            forget(username, owner.userId)
+            throw e
+          }
+          previous != null && e.transient() -> FeedResult(bundle.profile, previous)
+          first != null && first.items.isNotEmpty() -> FeedResult(bundle.profile, fresh(first))
+          tab == TabName.REELS && cursor == null && (e.transient() || e.code == UpstreamErrorCode.UNSUPPORTED) -> {
+            val initial = cached(owner.owner.pageKey(TabName.POSTS, null), TtlMs.PAGE, ::pageFromJson)
+            val videos = initial?.value?.items?.filter { it.kind == MediaKind.REEL || it.kind == MediaKind.VIDEO }.orEmpty()
+            if (videos.isEmpty() || initial == null || initial.provenance.stale) throw e
+            FeedResult(bundle.profile, Resolved(PageDTO(videos, null, Continuation.UNKNOWN, true),
+              initial.provenance.copy(source = Source.PREVIEW)))
+          }
+          else -> throw e
+        }
       }
-    val profile = resolved.data.profile
-    if (profile.isPrivate) {
-      return StoryResultDTO.Unavailable("This profile is private. Its story is not accessible without login.")
     }
-    if (!Regex("""^\d{1,32}$""").matches(profile.userId)) return StoryResultDTO.Unavailable(STORY_EMPTY_REASON)
-    return reelsResult("story:${profile.userId}", profile.userId, 60_000L, 15 * 60_000L, STORY_EMPTY_REASON)
+
+  suspend fun post(code: String, owner: Owner?, refresh: Boolean = false): Resolved<MediaDetailDTO> = action {
+    parseCode(code)
+    if (owner != null) verify(profile(owner.username).profile.value, owner)
+    val key = (owner?.prefix() ?: "direct:") + "post:$code"
+    val previous = cached(key, TtlMs.POST) { mediaDetailFromJson(it, code) }
+      ?.takeIf { owner == null || it.value.ownerId == null || it.value.ownerId == owner.userId }
+    if (previous != null && !previous.provenance.stale && !refresh) return@action previous
+    try {
+      val detail = fetch { client.post(code, owner) }
+      if (owner != null && detail.ownerId != null && detail.ownerId != owner.userId) {
+        throw UpstreamException(UpstreamErrorCode.UNKNOWN_OWNER)
+      }
+      currentCoroutineContext().ensureActive()
+      if (!detail.partial) cache.put(key, detail.toJson()) else cache.remove(key)
+      fresh(detail)
+    } catch (e: UpstreamException) {
+      if (!e.transient()) {
+        cache.remove(key)
+        cache.remove("direct:post:$code")
+      }
+      if (!refresh && previous != null && owner != null && previous.value.ownerId == owner.userId && e.transient()) previous
+      else throw e
+    }
   }
 
-  suspend fun highlightItems(id: String): StoryResultDTO =
-    reelsResult(
-      "highlight:$id",
-      "highlight:$id",
-      10 * 60_000L,
-      TtlMs.STALE_MAX,
-      "Highlight items are not accessible right now. The cover came from the public profile page.",
-    )
-
-  // ---- recents (SharedPreferences, newest first, max 8, deduped) ----
-
-  fun recents(): List<String> {
-    val raw = prefs.getString(KEY_RECENTS, "") ?: ""
-    return raw.split(",").filter { it.isNotEmpty() }
+  suspend fun stories(owner: Owner, highlight: String?, refresh: Boolean = false): Resolved<StoryCollection> = action {
+    val resolved = profile(owner.username).profile
+    verify(resolved.value, owner)
+    if (highlight != null && (decimalId(highlight, 5) == null || resolved.value.highlights.none { it.id == highlight })) {
+      throw UpstreamException(UpstreamErrorCode.NOT_FOUND)
+    }
+    val id = if (highlight == null) owner.userId else "highlight:$highlight"
+    val key = owner.prefix() + id
+    val ttl = if (highlight == null) 60_000L else 600_000L
+    val previous = cached(key, ttl, ::storiesFromJson)?.takeIf { copy ->
+      highlight != null || copy.value.items.all { it.takenAt == null || now() / 1000 - it.takenAt in 0 until 86_400 }
+    }
+    if (previous != null && !previous.provenance.stale && !refresh) return@action previous
+    if (resolved.provenance.stale) throw UpstreamException(UpstreamErrorCode.NETWORK)
+    try {
+      val result = storyCollection(fetch { client.stories(id) }, id, owner.userId)
+      currentCoroutineContext().ensureActive()
+      if (!result.partial && result.status in setOf(Availability.AVAILABLE, Availability.EMPTY)) cache.put(key, result.toJson())
+      else cache.remove(key)
+      fresh(result)
+    } catch (e: UpstreamException) {
+      if (!e.transient()) cache.remove(key)
+      if (!refresh && previous != null && previous.value.status == Availability.AVAILABLE && e.transient() &&
+        (highlight != null || now() - previous.provenance.fetchedAt < 900_000L && previous.value.items.all { it.takenAt != null })) previous
+      else throw e
+    }
   }
 
-  fun touchRecent(username: String) = saveRecent(username)
+  internal fun expired(provenance: Provenance) = now() - provenance.fetchedAt !in 0 until TtlMs.PROFILE
 
-  private fun saveRecent(username: String) {
-    val next = (listOf(username) + recents().filter { it != username }).take(8)
-    prefs.edit().putString(KEY_RECENTS, next.joinToString(",")).apply()
-  }
-
-  fun clearRecents() {
-    prefs.edit().remove(KEY_RECENTS).apply()
-  }
-
-  companion object {
-    const val STORY_EMPTY_REASON =
-      "No public story is accessible right now. Live stories often need login; highlights usually work without it."
-    private const val KEY_RECENTS = "recents"
-  }
+  suspend fun clearCache() = withContext(io) { cache.clear() }
 }

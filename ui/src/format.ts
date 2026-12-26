@@ -1,31 +1,38 @@
-const COUNT_UNITS = ["K", "M", "B", "T"];
+import type { MediaSummary, Provenance } from "../../shared/types";
+
+const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+const date = new Intl.DateTimeFormat(undefined, { dateStyle: "long" });
+const time = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+const plurals = new Intl.PluralRules("en");
 
 export function formatCount(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) return "—";
-  const sign = value < 0 ? "-" : "";
-  const abs = Math.trunc(Math.abs(value));
-  if (abs < 1000) return `${sign}${abs}`;
-  let scaled = abs;
-  let unit = -1;
-  while (scaled >= 1000 && unit < COUNT_UNITS.length - 1) {
-    scaled /= 1000;
-    unit += 1;
-  }
-  // Rounding can push 999999 to "1000K"; promote once more in that case.
-  if (scaled >= 999.95 && unit < COUNT_UNITS.length - 1) {
-    scaled /= 1000;
-    unit += 1;
-  }
-  return `${sign}${trimZeros(scaled)}${COUNT_UNITS[unit]}`;
+  if (value === null || value < 0 || !Number.isSafeInteger(value)) return "—";
+  return compact.format(value);
 }
 
-function trimZeros(n: number): string {
-  return n.toFixed(1).replace(/\.0$/, "");
+export function countLabel(value: number | null, noun: string): string {
+  return value !== null && plurals.select(value) === "one" ? noun : noun + "s";
 }
 
 export function formatDate(unixSeconds: number | null): string {
-  if (unixSeconds === null || !Number.isFinite(unixSeconds) || unixSeconds <= 0) return "";
-  const d = new Date(unixSeconds * 1000);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleDateString(undefined, { month: "long", day: "numeric", year: "numeric" });
+  if (unixSeconds === null || !Number.isSafeInteger(unixSeconds) || unixSeconds < 1_000_000_000 || unixSeconds > 4_102_444_800) return "";
+  return date.format(unixSeconds * 1000);
+}
+
+export function formatTime(ms: number): string {
+  return ms >= 0 && ms <= 8.64e15 ? time.format(ms) : "unknown time";
+}
+
+export function sourceLabel(meta: Provenance): string {
+  if (meta.source === "fixture") return "Offline fixture data";
+  if (meta.stale) return `Older cached copy from ${formatTime(meta.fetchedAt)}`;
+  return `${meta.source === "cache" ? "Cached" : "Checked"} ${formatTime(meta.fetchedAt)}`;
+}
+
+export function tileLabel(item: MediaSummary, index: number): string {
+  return [
+    `Open ${item.kind} ${index + 1}`, formatDate(item.takenAt),
+    item.likeCount !== null && `${formatCount(item.likeCount)} ${countLabel(item.likeCount, "like")}`,
+    item.commentCount !== null && `${formatCount(item.commentCount)} ${countLabel(item.commentCount, "comment")}`,
+  ].filter(Boolean).join(", ");
 }

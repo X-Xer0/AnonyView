@@ -6,7 +6,7 @@
     "profilePicUrl": "https://scontent.cdninstagram.com/fixture-avatar.jpg",
     "followers": 1204,
     "following": 87,
-    "mediaCount": 3,
+    "mediaCount": 5,
     "isPrivate": false,
     "isVerified": true,
     "hasStory": true,
@@ -15,10 +15,18 @@
         "id": "17900000000000001",
         "title": "Travel",
         "coverUrl": "https://scontent.cdninstagram.com/fixture-cover.jpg"
+      },
+      {
+        "id": "17900000000000002",
+        "title": "Unavailable",
+        "coverUrl": "https://scontent.cdninstagram.com/fixture-2.jpg"
       }
     ],
     "pageId": "17841400000000000",
-    "userId": "12345"
+    "userId": "12345",
+    "visibility": "public",
+    "storyStatus": "reported",
+    "highlightsPartial": false
   },
   "posts": {
     "items": [
@@ -43,9 +51,11 @@
         "carouselCount": null
       }
     ],
-    "endCursor": null,
-    "hasNextPage": false,
-    "partial": false
+    "endCursor": "page2",
+    "hasNextPage": true,
+    "partial": false,
+    "continuation": "more",
+    "rejected": 0
   },
   "reels": {
     "items": [
@@ -62,7 +72,9 @@
     ],
     "endCursor": null,
     "hasNextPage": false,
-    "partial": false
+    "partial": false,
+    "continuation": "end",
+    "rejected": 0
   },
   "highlightItems": [
     {
@@ -85,6 +97,8 @@
         "width": 1080,
         "height": 1080
       }
-    ]
+    ],
+    "partial": false,
+    "missingCount": 0
   }
 }

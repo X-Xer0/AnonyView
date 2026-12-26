@@ -1,365 +1,329 @@
+import { isCode, isCursor } from "../shared/input.js";
+import { mediaUrl } from "../shared/validation.js";
 import type {
-  HighlightDTO,
-  MediaDetailDTO,
-  MediaItemDTO,
-  MediaKind,
-  MediaSummary,
-  PageDTO,
-  ProfileDTO,
-  StoryItemDTO,
+  HighlightDTO, MediaDetailDTO, MediaItemDTO, MediaKind, MediaSummary, PageDTO, ProfileDTO, StoryContent, StoryItemDTO,
 } from "../shared/types.js";
 
 export type Obj = Record<string, unknown>;
+const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+const str = (v: unknown): string => typeof v === "string" ? v.slice(0, 65536) : "";
+const url = (v: unknown): string => mediaUrl(v) !== null ? str(v) : "";
 
-function isObj(v: unknown): v is Obj {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
+function count(v: unknown): number | null {
+  const n = typeof v === "string" && /^\d+$/.test(v) ? Number(v) : v;
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
-function asStr(v: unknown): string {
-  return typeof v === "string" ? v : "";
+function unixSeconds(v: unknown): number | null {
+  const value = count(v);
+  if (value === null) return null;
+  const seconds = value >= 1e12 ? Math.floor(value / 1000) : value;
+  return seconds >= 1e9 && seconds <= 4_102_444_800 ? seconds : null;
 }
 
-function asNum(v: unknown): number | null {
-  if (typeof v === "number") return Number.isFinite(v) ? v : null;
-  if (typeof v === "string" && v.trim().length > 0) {
-    const n = Number(v);
-    return Number.isFinite(n) ? n : null;
-  }
-  return null;
+function decimal(v: unknown, min = 1): string {
+  const raw = typeof v === "number" && Number.isSafeInteger(v) ? String(v) : str(v);
+  return raw.length >= min && /^\d{1,32}$/.test(raw) && !/^0+$/.test(raw) ? raw : "";
 }
 
-/** Instagram taken_at is unix seconds; normalise any millisecond-shaped value defensively. */
-function asUnixSeconds(v: unknown): number | null {
-  const n = asNum(v);
-  if (n === null) return null;
-  return n > 1e12 ? Math.floor(n / 1000) : n;
-}
+const MAX_VISITS = 100_000;
+const MAX_DEPTH = 64;
+const MAX_SCRIPT_BYTES = 10 * 1024 * 1024;
+const MAX_BATCH = 100;
+const MAX_CAROUSEL = 50;
+const MAX_CANDIDATES = 64;
 
-const MAX_WALK_DEPTH = 64;
-
-function walkEmbedded(obj: unknown, out: Obj[]): void {
-  const stack: Array<{ node: unknown; depth: number }> = [{ node: obj, depth: 0 }];
-  while (stack.length > 0) {
-    const frame = stack.pop();
-    if (frame === undefined || frame.depth > MAX_WALK_DEPTH) continue;
-    const { node, depth } = frame;
-    if (Array.isArray(node)) {
-      for (let i = node.length - 1; i >= 0; i--) stack.push({ node: node[i], depth: depth + 1 });
-      continue;
+/** Stop walking on budget exhaustion. Recursion is depth-limited and never copies a wide array. */
+function walk(value: unknown, visit: (o: Obj) => void, budget: {left: number}, depth = 0): void {
+  if (--budget.left < 0 || depth > MAX_DEPTH) return;
+  if (Array.isArray(value)) {
+    for (const child of value) {
+      if (budget.left <= 0) break;
+      walk(child, visit, budget, depth + 1);
     }
-    if (!isObj(node)) continue;
-    const bbox = node["__bbox"];
-    const data = isObj(bbox) && isObj(bbox["result"]) ? bbox["result"]["data"] : undefined;
-    if (isObj(data)) out.push(data);
-    const values = Object.values(node);
-    for (let i = values.length - 1; i >= 0; i--) stack.push({ node: values[i], depth: depth + 1 });
+  } else if (isObj(value)) {
+    visit(value);
+    for (const key in value) {
+      if (budget.left <= 0) break;
+      if (Object.hasOwn(value, key)) walk(value[key], visit, budget, depth + 1);
+    }
   }
 }
 
-/** Extract the `data` objects Instagram embeds in application/json scripts. Never throws. */
 export function extractPageData(html: string): Obj[] {
   const out: Obj[] = [];
-  for (const match of html.matchAll(/<script[^>]*type\s*=\s*["']application\/json["'][^>]*>(.*?)<\/script\s*>/gis)) {
+  const budget = {left: MAX_VISITS};
+  let bytesLeft = MAX_SCRIPT_BYTES;
+  let scripts = 0;
+  const encoder = new TextEncoder();
+  for (const match of html.matchAll(/<script\b[^>]*\btype\s*=\s*["']application\/json["'][^>]*>(.*?)<\/script\s*>/gis)) {
+    if (++scripts > 256) return [];
     const body = match[1];
-    if (body === undefined) continue;
+    if (!body) continue;
+    if (body.length > bytesLeft || (bytesLeft -= encoder.encode(body).byteLength) < 0) return [];
     try {
-      walkEmbedded(JSON.parse(body) as unknown, out);
+      const root: unknown = JSON.parse(body);
+      walk(root, o => {
+        const result = isObj(o.__bbox) ? o.__bbox.result : null;
+        if (isObj(result) && isObj(result.data)) out.push(result.data);
+      }, budget);
+      // A discarded block might contain a privacy decision. Refuse the entire result.
+      if (budget.left <= 0) return [];
     } catch {
-      // A malformed script block must not sink the whole page.
+      // Embedded scripts from other page components need not contain valid JSON.
     }
   }
   return out;
 }
 
-/**
- * Merge user blocks for one identity only. When `expectedUsername` is given, blocks naming a
- * different user are ignored entirely (prevents franken-merges from suggested-profile blocks);
- * later blocks may only fill fields that are still missing/empty, never overwrite identity data.
- */
+function privacy(v: unknown): ProfileDTO["visibility"] {
+  if (v === true || v === 1 || v === "true" || v === "1") return "private";
+  if (v === false || v === 0 || v === "false" || v === "0") return "public";
+  return "unknown";
+}
+
+function sameOwner(block: Obj, user: Obj): boolean {
+  if (block === user) return true;
+  const name = str(block.username).toLowerCase();
+  if (name && name !== str(user.username).toLowerCase()) return false;
+  const pk = decimal(block.pk);
+  const id = decimal(block.id);
+  const targetPk = decimal(user.pk);
+  const targetId = decimal(user.id);
+  return !!(pk || id) && (!pk || pk === (targetPk || targetId)) && (!id || id === (targetId || targetPk));
+}
+
+const fields = [
+  "biography", "full_name", "profile_pic_url_hd", "profile_pic_url", "follower_count", "following_count",
+  "media_count", "all_media_count", "is_verified", "latest_reel_media",
+  "lox_highlights_connection", "polaris_ordered_timeline_connection",
+] as const;
+function richness(value: unknown): number {
+  if (isObj(value)) return Array.isArray(value.edges) ? 1 + Math.min(value.edges.length, MAX_BATCH) : 0;
+  if (typeof value === "string") return value.length;
+  return typeof value === "number" || typeof value === "boolean" ? 1 : 0;
+}
+
 export function mergeUserBlocks(datas: Obj[], expectedUsername?: string): Obj {
-  const merged: Obj = {};
-  const want = expectedUsername?.toLowerCase();
-  const apply = (u: Obj): void => {
-    const name = typeof u["username"] === "string" ? (u["username"] as string).toLowerCase() : "";
-    if (want !== undefined && name.length > 0 && name !== want) return;
-    for (const [k, v] of Object.entries(u)) {
-      const cur = merged[k];
-      const curEmpty = cur === undefined || cur === null || cur === "";
-      if (merged[k] === undefined || (curEmpty && v !== undefined && v !== null && v !== "")) merged[k] = v;
-    }
-  };
-  for (const d of datas) {
-    const u = d["xig_user_by_username"];
-    if (isObj(u)) apply(u);
-    const node = d["node"];
-    if (isObj(node) && isObj(node["xig_user_by_username"])) {
-      apply(node["xig_user_by_username"] as Obj);
+  const blocks = datas.flatMap(d => [d.xig_user_by_username, isObj(d.node) ? d.node.xig_user_by_username : null]).filter(isObj);
+  const want = expectedUsername?.toLowerCase() ?? str(blocks.find(b => str(b.username))?.username).toLowerCase();
+  if (!want) return {};
+  const named = blocks.filter(b => str(b.username).toLowerCase() === want);
+  const pks = new Set(named.map(b => decimal(b.pk)).filter(Boolean));
+  const ids = new Set(named.map(b => decimal(b.id)).filter(Boolean));
+  if (pks.size > 1 || ids.size > 1 || (!pks.size && !ids.size)) return {};
+  const [pk] = pks;
+  const [id] = ids;
+  // Distinct user and page IDs require a single block proving their relationship.
+  if (pk && id && pk !== id && !named.some(b => decimal(b.pk) === pk && decimal(b.id) === id)) return {};
+  const merged: Obj = { username: want, pk, id };
+  const decisions = new Set<ProfileDTO["visibility"]>();
+  for (const block of blocks) {
+    if (!sameOwner(block, merged)) continue;
+    if (Object.hasOwn(block, "is_private")) decisions.add(privacy(block.is_private));
+    for (const key of fields) {
+      if (richness(block[key]) > richness(merged[key])) merged[key] = block[key];
     }
   }
+  if (named.some(b => privacy(b.is_private) === "private") || decisions.has("private")) merged.is_private = true;
+  else if (decisions.has("public") && !decisions.has("unknown")) merged.is_private = false;
   return merged;
 }
 
-function findConnection(datas: Obj[], user: Obj, key: string): Obj | null {
-  const direct = user[key];
-  if (isObj(direct)) return direct;
+export function timelineConnection(datas: Obj[], user: Obj): Obj | null {
+  const key = "polaris_ordered_timeline_connection";
+  let best = user[key];
   for (const d of datas) {
-    const node = d["node"];
-    if (isObj(node) && isObj(node[key])) return node[key] as Obj;
-    if (isObj(d[key])) return d[key] as Obj;
-  }
-  return null;
-}
-
-export function toProfile(user: Obj): ProfileDTO {
-  const highlights: HighlightDTO[] = [];
-  const lox = user["lox_highlights_connection"];
-  if (isObj(lox) && Array.isArray(lox["edges"])) {
-    for (const edge of lox["edges"] as unknown[]) {
-      if (!isObj(edge) || !isObj(edge["node"])) continue;
-      const n = edge["node"] as Obj;
-      const idNum = asNum(n["id"]);
-      const id = asStr(n["id"]) || (idNum !== null ? String(Math.trunc(idNum)) : "");
-      const cover = asStr(n["cover_media_cropped_thumbnail_url"]) || asStr(n["cover_media_thumbnail_url"]);
-      if (id.length > 0 && cover.length > 0) {
-        highlights.push({ id, title: asStr(n["title"]) || "Highlight", coverUrl: cover });
-      }
+    for (const node of [d.node, d]) {
+      if (!isObj(node) || !isObj(node[key])) continue;
+      const context = !decimal(node.pk) && !decimal(node.id) && isObj(node.xig_user_by_username) ? node.xig_user_by_username : node;
+      if (sameOwner(context, user) && richness(node[key]) > richness(best)) best = node[key];
     }
   }
-  const latestReel = asNum(user["latest_reel_media"]);
-  const privateRaw: unknown = user["is_private"];
+  return isObj(best) ? best : null;
+}
+
+export function toProfile(user: Obj, nowMs?: number): ProfileDTO {
+  const visibility = privacy(user.is_private);
+  const highlights = new Map<string, HighlightDTO>();
+  let highlightsPartial = false;
+  const connection = user.lox_highlights_connection;
+  if (visibility === "public" && isObj(connection) && Array.isArray(connection.edges)) {
+    highlightsPartial = connection.edges.length > MAX_BATCH ||
+      (isObj(connection.page_info) && connection.page_info.has_next_page === true);
+    for (const edge of connection.edges.slice(0, MAX_BATCH)) {
+      const n = isObj(edge) ? edge.node : null;
+      const id = isObj(n) ? decimal(n.id, 5) : "";
+      if (!id || !isObj(n)) { highlightsPartial = true; continue; }
+      const coverUrl = url(n.cover_media_cropped_thumbnail_url) || url(n.cover_media_thumbnail_url);
+      if (!coverUrl) highlightsPartial = true;
+      if (!highlights.has(id) || (!highlights.get(id)?.coverUrl && coverUrl)) highlights.set(id, {id, title:str(n.title).slice(0,200) || "Highlight", coverUrl});
+    }
+  }
+  const latest = unixSeconds(user.latest_reel_media);
+  const now = nowMs === undefined ? latest : Math.floor(nowMs / 1000);
+  const storyStatus = visibility === "private" || count(user.latest_reel_media) === 0 ? "absent" :
+    visibility !== "public" || latest === null || now === null || latest > now + 300 ? "unknown" :
+    now - latest < 86400 ? "reported" : "absent";
   return {
-    username: asStr(user["username"]),
-    fullName: asStr(user["full_name"]),
-    biography: asStr(user["biography"]),
-    profilePicUrl: asStr(user["profile_pic_url_hd"]) || asStr(user["profile_pic_url"]),
-    followers: asNum(user["follower_count"]),
-    following: asNum(user["following_count"]),
-    mediaCount: asNum(user["media_count"]) ?? asNum(user["all_media_count"]),
-    isPrivate: privateRaw === true || privateRaw === 1 || privateRaw === "true",
-    isVerified: user["is_verified"] === true,
-    hasStory: latestReel !== null && latestReel > 0,
-    highlights,
-    pageId: asStr(user["id"]) || asStr(user["pk"]),
-    userId: asStr(user["pk"]) || asStr(user["id"]),
+    username: str(user.username).toLowerCase(), fullName:str(user.full_name).slice(0,512), biography:str(user.biography).slice(0,4096),
+    profilePicUrl:url(user.profile_pic_url_hd) || url(user.profile_pic_url),
+    followers:count(user.follower_count), following:count(user.following_count),
+    mediaCount:count(user.media_count) ?? count(user.all_media_count),
+    visibility, isPrivate: visibility !== "public", isVerified:user.is_verified === true,
+    storyStatus, hasStory:storyStatus === "reported", latestStory:visibility === "public" ? latest : null,
+    highlights:[...highlights.values()], highlightsPartial,
+    pageId:decimal(user.id) || decimal(user.pk), userId:decimal(user.pk) || decimal(user.id),
   };
 }
 
+function canonicalCode(node: Obj): string {
+  if (node.code != null && node.shortcode != null && node.code !== node.shortcode) return "";
+  const code = node.code ?? node.shortcode;
+  return isCode(code) ? code : "";
+}
+
 function mediaKind(node: Obj): MediaKind {
-  const typename = asStr(node["__typename"]);
-  const product = asStr(node["product_type"]);
-  const mediaType = asNum(node["media_type"]);
-  const carouselCount = asNum(node["carousel_media_count"]);
-  const carouselArr = node["carousel_media"];
-  if (
-    typename.includes("Carousel") ||
-    typename.includes("Sidecar") ||
-    (carouselCount !== null && carouselCount > 1) ||
-    (Array.isArray(carouselArr) && carouselArr.length > 1)
-  ) {
-    return "carousel";
-  }
-  if (product === "clips" || product === "reels" || mediaType === 2 || typename.includes("Video")) {
-    return product === "clips" || product === "reels" ? "reel" : "video";
-  }
+  const name = str(node.__typename);
+  if (/Carousel|Sidecar/.test(name) || Array.isArray(node.carousel_media) || count(node.media_type) === 8 ||
+      (count(node.carousel_media_count) ?? 0) > 1) return "carousel";
+  if (node.product_type === "clips" || node.product_type === "reels") return "reel";
+  if (count(node.media_type) === 2 || name.includes("Video") || node.video_url || Array.isArray(node.video_versions)) return "video";
   return "image";
 }
 
-const stpOf = (url: string): string => /[?&]stp=([^&]+)/.exec(url)?.[1] ?? "";
-
-/** Logged-out candidates often carry only a url: width lives in the `stp` size segment (s1080x1080, p720x720). No size segment means the original rendition, reported as null (unknown) and ranked largest by pickLargest. */
-export function candidateWidth(url: string, explicit: unknown): number | null {
-  const fromField = asNum(explicit);
-  if (fromField !== null) return fromField;
-  const sized = /(\d{2,5})x\d{2,5}/.exec(stpOf(url));
-  if (sized?.[1] !== undefined) return Number(sized[1]);
-  return null;
+function dimension(value: unknown): number | null {
+  const n = count(value);
+  return n !== null && n > 0 && n <= 16384 ? n : null;
 }
 
-const isCropVariant = (url: string): boolean => /^c\d/.test(stpOf(url));
-
-interface Candidate {
-  url: string;
-  width: number | null;
-  height: number | null;
+const stpOf = (raw: string): string => /[?&]stp=([^&]+)/.exec(raw)?.[1] ?? "";
+export function candidateWidth(raw: string, explicit: unknown): number | null {
+  return dimension(explicit) ?? dimension(/(\d{2,5})x\d{2,5}/.exec(stpOf(raw))?.[1]);
 }
 
-function toCandidates(list: unknown): Candidate[] {
-  if (!Array.isArray(list)) return [];
-  return list
-    .filter(isObj)
-    .map((c) => ({
-      url: asStr(c["url"]),
-      width: asNum(c["width"]) ?? candidateWidth(asStr(c["url"]), undefined),
-      height: asNum(c["height"]),
-    }))
-    .filter((c) => c.url.length > 0);
-}
-
-function pickLargest(cands: Candidate[]): Candidate | null {
-  const rank = (c: Candidate): number => (c.width === null ? Number.POSITIVE_INFINITY : c.width);
-  return cands.reduce<Candidate | null>((best, cand) => {
-    if (best === null) return cand;
-    const candW = rank(cand);
-    const bestW = rank(best);
-    return candW > bestW || (candW === bestW && isCropVariant(best.url) && !isCropVariant(cand.url)) ? cand : best;
-  }, null);
-}
-
-function deepThumbnail(node: Obj): string {
-  const direct = asStr(node["display_uri"]) || asStr(node["display_url"]) || asStr(node["thumbnail_url"]);
-  if (direct.length > 0) return direct;
-  const images = node["image_versions2"];
-  if (isObj(images)) {
-    const cands = toCandidates(images["candidates"]);
-    // Unknown width = original rendition (largest): rank it last so the mid pick stays a mid-size thumb.
-    cands.sort((a, b) => (a.width ?? Number.POSITIVE_INFINITY) - (b.width ?? Number.POSITIVE_INFINITY));
-    const sized = cands.filter((c) => c.width !== null);
-    const pool = sized.length > 0 ? sized : cands;
-    const mid = pool[Math.floor(pool.length / 2)];
-    if (mid) return mid.url;
+function candidate(list: unknown, type: "image" | "video", target: number): MediaItemDTO | null {
+  if (!Array.isArray(list)) return null;
+  let best: MediaItemDTO | null = null;
+  let rank = Infinity;
+  for (const c of list.slice(0, MAX_CANDIDATES)) {
+    if (!isObj(c)) continue;
+    const src = url(c.url);
+    if (!src) continue;
+    if ((c.width !== undefined && !dimension(c.width)) || (c.height !== undefined && !dimension(c.height))) continue;
+    const width = candidateWidth(src, c.width);
+    const height = dimension(c.height);
+    const hint = stpOf(src);
+    const original = /^dst-/.test(hint) && width === null && c.width === undefined;
+    const distance = width === null ? (original && target >= 1080 ? -1 : 50000) :
+      width >= target ? width - target : 20000 + target - width;
+    const score = distance + (/^c\d/.test(hint) ? 0.5 : 0);
+    if (score < rank) { rank = score; best = {type, url:src, width, height}; }
   }
-  return "";
+  return best;
 }
 
-const CODE_RE = /^[A-Za-z0-9_-]{1,64}$/;
+function image(node: Obj, target = 1080): MediaItemDTO | null {
+  const versions = node.image_versions2;
+  const selected = isObj(versions) ? candidate(versions.candidates, "image", target) : null;
+  if (selected) return selected;
+  const src = url(node.display_uri) || url(node.display_url) || url(node.thumbnail_url);
+  return src ? {type:"image", url:src, width:null, height:null} : null;
+}
 
-export function toMediaSummary(rawNode: unknown): MediaSummary | null {
-  if (!isObj(rawNode)) return null;
-  const node = isObj(rawNode["media"]) ? (rawNode["media"] as Obj) : rawNode;
-  const code = asStr(node["code"]) || asStr(node["shortcode"]);
-  const thumb = deepThumbnail(node);
-  if (!CODE_RE.test(code) || thumb.length === 0) return null;
+export function toMediaSummary(raw: unknown): MediaSummary | null {
+  if (!isObj(raw)) return null;
+  const node = isObj(raw.media) ? raw.media : raw;
+  const code = canonicalCode(node);
+  if (!code) return null;
   const kind = mediaKind(node);
   return {
-    code,
-    kind,
-    thumbnailUrl: thumb,
-    permalink: kind === "reel" ? `https://www.instagram.com/reel/${code}/` : `https://www.instagram.com/p/${code}/`,
-    takenAt: asUnixSeconds(node["taken_at"]),
-    likeCount: asNum(node["like_count"]),
-    commentCount: asNum(node["comment_count"]),
-    carouselCount: asNum(node["carousel_media_count"]),
+    code, kind, thumbnailUrl:image(node, 360)?.url ?? "",
+    permalink:`https://www.instagram.com/${kind === "reel" ? "reel" : "p"}/${code}/`,
+    takenAt:unixSeconds(node.taken_at), likeCount:count(node.like_count), commentCount:count(node.comment_count),
+    carouselCount:count(node.carousel_media_count),
   };
 }
 
 export function toPage(connection: Obj | null): PageDTO {
-  if (connection === null || !Array.isArray(connection["edges"])) {
-    return { items: [], endCursor: null, hasNextPage: false, partial: true };
-  }
-  const edges = (connection["edges"] as unknown[]).slice(0, 100);
-  const items = edges
-    .map((edge) => toMediaSummary(isObj(edge) ? edge["node"] : undefined))
-    .filter((s): s is MediaSummary => s !== null);
-  const pageInfo = connection["page_info"];
-  let endCursor: string | null = null;
-  let hasNextPage = false;
-  if (isObj(pageInfo)) {
-    const cursor = pageInfo["end_cursor"];
-    endCursor = typeof cursor === "string" && cursor.length > 0 ? cursor : null;
-    hasNextPage = pageInfo["has_next_page"] === true && endCursor !== null;
-  }
-  return { items, endCursor, hasNextPage, partial: false };
-}
-
-export function timelineConnection(datas: Obj[], user: Obj): Obj | null {
-  return findConnection(datas, user, "polaris_ordered_timeline_connection");
-}
-
-function imageItem(node: Obj): MediaItemDTO | null {
-  const images = node["image_versions2"];
-  const cand = isObj(images) ? pickLargest(toCandidates(images["candidates"])) : null;
-  if (cand !== null) return { type: "image", url: cand.url, width: cand.width, height: cand.height };
-  const direct = asStr(node["display_uri"]) || asStr(node["display_url"]);
-  if (direct.length > 0) return { type: "image", url: direct, width: null, height: null };
-  return null;
-}
-
-function videoItem(node: Obj): MediaItemDTO | null {
-  const cand = pickLargest(toCandidates(node["video_versions"]));
-  if (cand !== null) return { type: "video", url: cand.url, width: cand.width, height: cand.height };
-  const direct = asStr(node["video_url"]);
-  if (direct.length > 0) return { type: "video", url: direct, width: null, height: null };
-  return null;
-}
-
-/** Normalise items from the mobile reels_media payload (`reels.<id>.items`). Never throws. */
-export function iphoneStoryItems(payload: unknown, reelId: string): StoryItemDTO[] {
-  if (!isObj(payload)) return [];
-  const reels = payload["reels"];
-  if (!isObj(reels)) return [];
-  const reel = reels[reelId];
-  if (!isObj(reel) || !Array.isArray(reel["items"])) return [];
-  return (reel["items"] as unknown[]).slice(0, 100).flatMap((raw) => {
-    if (!isObj(raw)) return [];
-    const mt = asNum(raw["media_type"]);
-    const best = mt === 1 ? (imageItem(raw) ?? videoItem(raw)) : (videoItem(raw) ?? imageItem(raw));
-    return best === null ? [] : [{ type: best.type, url: best.url, takenAt: asUnixSeconds(raw["taken_at"]) }];
-  });
-}
-
-function captionText(node: Obj): string {
-  const caption = node["caption"];
-  if (typeof caption === "string") return caption;
-  if (isObj(caption)) return asStr(caption["text"]);
-  return "";
-}
-
-export function findMediaObject(datas: Obj[], expectedCode?: string): Obj | null {
-  const isMedia = (o: Obj): boolean =>
-    asStr(o["code"]).length > 0 &&
-    (o["__typename"] !== undefined || o["media_type"] !== undefined) &&
-    (o["display_uri"] !== undefined || o["image_versions2"] !== undefined || o["carousel_media"] !== undefined);
-  let firstMatch: Obj | null = null;
-  const visit = (o: unknown, depth: number): Obj | null => {
-    if (depth > 32) return null;
-    if (Array.isArray(o)) {
-      for (const v of o) {
-        const found = visit(v, depth + 1);
-        if (found !== null) return found;
-      }
-      return null;
+  const edges = connection?.edges;
+  const pageInfo = connection?.page_info;
+  const mapped = new Map<string, MediaSummary>();
+  let rejected = Array.isArray(edges) ? Math.max(0, edges.length - MAX_BATCH) : 0;
+  if (Array.isArray(edges)) {
+    for (const edge of edges.slice(0, MAX_BATCH)) {
+      const media = toMediaSummary(isObj(edge) ? edge.node : null);
+      if (!media) { rejected++; continue; }
+      if (!mapped.has(media.code)) mapped.set(media.code, media);
     }
-    if (!isObj(o)) return null;
-    if (isMedia(o)) {
-      if (expectedCode !== undefined && (asStr(o["code"]) === expectedCode || asStr(o["shortcode"]) === expectedCode)) return o;
-      if (firstMatch === null) firstMatch = o;
-      if (expectedCode === undefined) return o;
-    }
-    for (const v of Object.values(o)) {
-      const found = visit(v, depth + 1);
-      if (found !== null) return found;
-    }
-    return null;
-  };
-  for (const d of datas) {
-    const found = visit(d, 0);
-    if (found !== null) return found;
   }
-  return expectedCode === undefined ? firstMatch : null;
+  const items = [...mapped.values()];
+  const info = Array.isArray(edges) && isObj(pageInfo) ? pageInfo : {};
+  const endCursor = info.has_next_page === true && isCursor(info.end_cursor) ? info.end_cursor : null;
+  const continuation = endCursor !== null ? "more" : info.has_next_page === false ? "end" : "unknown";
+  const partial = rejected > 0 || continuation === "unknown" || items.some(media => !media.thumbnailUrl);
+  return {items, endCursor, hasNextPage:continuation === "more", continuation, rejected, partial};
+}
+
+function mediaItem(raw: unknown): MediaItemDTO {
+  const missing: MediaItemDTO = {type:"missing", url:"", width:null, height:null};
+  if (!isObj(raw)) return missing;
+  const selected = candidate(raw.video_versions, "video", 1080);
+  if (selected) return selected;
+  const src = url(raw.video_url);
+  if (src) return {type:"video", url:src, width:null, height:null};
+  const still = image(raw);
+  if (!still) return missing;
+  const kind = mediaKind(raw);
+  return kind === "video" || kind === "reel" ? {...still, type:"poster"} : still;
+}
+
+/** Null means unrecognized or conflicting, never a verified empty collection. */
+export function storyContent(payload: unknown, reelId: string, owner?: string): StoryContent | null {
+  if (!isObj(payload) || !isObj(payload.reels) || payload.error || payload.errors ||
+      (payload.status !== undefined && payload.status !== "ok")) return null;
+  const reel = payload.reels[reelId];
+  if (!isObj(reel) || !Array.isArray(reel.items)) return null;
+  if (reel.id !== undefined && String(reel.id) !== reelId) return null;
+  if (owner && isObj(reel.user) && (decimal(reel.user.pk) || decimal(reel.user.id)) !== owner) return null;
+  if (!reel.items.length) return { available:false, code:"empty", reason:"No public items were returned.", partial:false };
+  const items: StoryItemDTO[] = [];
+  let partial = reel.items.length > MAX_BATCH;
+  for (const raw of reel.items.slice(0, MAX_BATCH)) {
+    const item = mediaItem(raw);
+    if (item.type === "missing") { partial = true; continue; }
+    if (item.type === "poster") partial = true;
+    items.push({type:item.type, url:item.url, takenAt:isObj(raw) ? unixSeconds(raw.taken_at) : null});
+  }
+  return items.length ? {available:true, items, partial} :
+    {available:false, code:"unsupported", reason:"No supported media formats were returned.", partial:true};
 }
 
 export function toMediaDetail(node: Obj): MediaDetailDTO {
   const kind = mediaKind(node);
-  const items: MediaItemDTO[] = [];
-  const carousel = node["carousel_media"];
-  if (Array.isArray(carousel)) {
-    for (const child of (carousel as unknown[]).slice(0, 50)) {
-      if (!isObj(child)) continue;
-      const item = videoItem(child) ?? imageItem(child);
-      if (item !== null) items.push(item);
-    }
-  }
-  if (items.length === 0) {
-    const single = videoItem(node) ?? imageItem(node);
-    if (single !== null) items.push(single);
-  }
+  const list = Array.isArray(node.carousel_media) ? node.carousel_media : [node];
+  const size = kind === "carousel" ? Math.max(count(node.carousel_media_count) ?? 0, list.length) : 1;
+  const items = Array.from({length:Math.min(size, MAX_CAROUSEL)}, (_, i) => mediaItem(list[i]));
+  const missingCount = size - items.filter(item => item.type === "image" || item.type === "video").length;
   return {
-    code: asStr(node["code"]) || asStr(node["shortcode"]),
-    kind,
-    caption: captionText(node),
-    likeCount: asNum(node["like_count"]),
-    commentCount: asNum(node["comment_count"]),
-    takenAt: asUnixSeconds(node["taken_at"]),
-    items,
+    code:canonicalCode(node), kind, caption:isObj(node.caption) ? str(node.caption.text) : str(node.caption),
+    likeCount:count(node.like_count), commentCount:count(node.comment_count), takenAt:unixSeconds(node.taken_at),
+    items, missingCount, partial:missingCount > 0 || (kind === "carousel" && !Array.isArray(node.carousel_media)),
   };
+}
+
+export function findMediaObject(datas: Obj[], expectedCode?: string): Obj | null {
+  let best: Obj | null = null;
+  let rank = -1;
+  const budget = {left:MAX_VISITS};
+  walk(datas, node => {
+    const code = canonicalCode(node);
+    if (!code || (expectedCode !== undefined && code !== expectedCode)) return;
+    const detail = toMediaDetail(node);
+    const count = detail.items.filter(item => item.type !== "missing").length;
+    if (!count) return;
+    const score = count * 10 + Number(!detail.partial) + Number(detail.kind === "carousel");
+    if (score > rank) { best = node; rank = score; }
+  }, budget);
+  return budget.left <= 0 ? null : best;
 }

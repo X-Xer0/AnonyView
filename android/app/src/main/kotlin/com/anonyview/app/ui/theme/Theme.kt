@@ -35,12 +35,12 @@ private val LightColors =
 
 private val DarkColors =
   darkColorScheme(
-    primary = AccentBlue,
-    onPrimary = androidx.compose.ui.graphics.Color.White,
+    primary = AccentTextDark,
+    onPrimary = androidx.compose.ui.graphics.Color.Black,
     primaryContainer = DarkPrimaryContainer,
     onPrimaryContainer = DarkOnPrimaryContainer,
-    secondary = AccentBlue,
-    onSecondary = androidx.compose.ui.graphics.Color.White,
+    secondary = AccentTextDark,
+    onSecondary = androidx.compose.ui.graphics.Color.Black,
     background = DarkBackground,
     onBackground = DarkOnSurface,
     surface = DarkSurface,

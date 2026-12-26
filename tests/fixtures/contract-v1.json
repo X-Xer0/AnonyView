@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "now": 1760000000000,
+  "inputs": [
+    {"raw":"@Example","kind":"profile","value":"example"},
+    {"raw":"instagram.com.test","kind":"profile","value":"instagram.com.test"},
+    {"raw":"instagram.com/example/reels/","kind":"profile","value":"example"},
+    {"raw":"https://www.instagram.com/stories/example/123/?utm_source=x","kind":"profile","value":"example"},
+    {"raw":"https://www.instagram.com/p/A%2DB/","kind":"post","value":"A-B"},
+    {"raw":"https://instagram.com/reel/A_b/","kind":"reel","value":"A_b"},
+    {"raw":"https://instagram.com/p/A%2fB/","kind":"invalid","value":""},
+    {"raw":"https://instagram.com/p/A%252DB/","kind":"invalid","value":""},
+    {"raw":"https://instagram.com/p/A+B/","kind":"invalid","value":""},
+    {"raw":"https://instagram.com/%E0%A4%A/","kind":"invalid","value":""},
+    {"raw":"https://instagram.com/stories/highlights/123/","kind":"invalid","value":""},
+    {"raw":"https://instagram.com/share/abc/","kind":"invalid","value":""},
+    {"raw":"https://instagram.com/p/ABC/extra/","kind":"invalid","value":""},
+    {"raw":"https://instagram.com/name/tagged/","kind":"invalid","value":""}
+  ],
+  "profiles": [
+    {
+      "raw":{"username":"example","pk":123,"id":"456","is_private":false,"latest_reel_media":1759999900,"lox_highlights_connection":{"edges":[{"node":{"id":"17900000000000001"}},{"node":{"id":"17900000000000001"}},{"node":{"id":17900000000000001}}]}},
+      "visibility":"public","userId":"123","pageId":"456","storyStatus":"reported","highlightIds":["17900000000000001"]
+    },
+    {
+      "raw":{"username":"example","id":"456","is_private":1,"latest_reel_media":0},
+      "visibility":"private","userId":"456","pageId":"456","storyStatus":"absent","highlightIds":[]
+    },
+    {
+      "raw":{"username":"example","pk":"123","id":"not-a-number"},
+      "visibility":"unknown","userId":"123","pageId":"123","storyStatus":"unknown","highlightIds":[]
+    },
+    {
+      "raw":{"username":"example","pk":"123","is_private":0,"latest_reel_media":1759900000},
+      "visibility":"public","userId":"123","pageId":"123","storyStatus":"absent","highlightIds":[]
+    }
+  ],
+  "pages": [
+    {"raw":{"edges":[],"page_info":{"has_next_page":false}},"codes":[],"partial":false,"continuation":"end","cursor":null},
+    {"raw":{"edges":[{"node":{"code":"ABC","display_uri":"https://scontent.cdninstagram.com/1.jpg"}},{"node":{"code":"ABC","display_uri":"https://scontent.cdninstagram.com/1.jpg"}}],"page_info":{"has_next_page":true,"end_cursor":"first"}},"codes":["ABC"],"partial":false,"continuation":"more","cursor":"first"},
+    {"raw":{"edges":[{"node":{"code":"ABC"}},{"node":null}],"page_info":{"has_next_page":true}},"codes":["ABC"],"partial":true,"continuation":"unknown","cursor":null}
+  ],
+  "stories": [
+    {"raw":{"status":"fail"},"reelId":"123","status":"unavailable"},
+    {"raw":{"reels":{"123":{"items":[]}}},"reelId":"456","status":"unavailable"},
+    {"raw":{"reels":{"123":{"items":[]}}},"reelId":"123","status":"empty"},
+    {"raw":{"reels":{"123":{"items":[{"media_type":1}]}}},"reelId":"123","status":"unsupported"},
+    {"raw":{"reels":{"123":{"items":[{"media_type":2,"video_url":"https://scontent.cdninstagram.com/x.mp4","taken_at":1759999900}]}}},"reelId":"123","status":"available"}
+  ],
+  "posts": [
+    {"raw":{"shortcode":"P1","display_url":"https://scontent.cdninstagram.com/a.jpg"},"code":"P1","types":["image"],"partial":false},
+    {"raw":{"code":"R2","product_type":"clips","video_url":"https://scontent.cdninstagram.com/a.mp4"},"code":"R2","types":["video"],"partial":false},
+    {"raw":{"code":"P3","media_type":8,"carousel_media":[{"display_url":"https://scontent.cdninstagram.com/a.jpg"},{},{"media_type":2,"display_uri":"https://scontent.cdninstagram.com/b.jpg"}]},"code":"P3","types":["image","missing","poster"],"partial":true}
+  ]
+}

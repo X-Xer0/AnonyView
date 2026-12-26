@@ -1,91 +1,79 @@
 package com.anonyview.app.domain
 
-import java.net.URLDecoder
 import java.net.URI
+import java.net.URLDecoder
 
-/** Port of shared/input.ts — the single input parser. Throws InputError, never raw URI errors. */
 class InputError(message: String) : Exception(message)
 
-private val RESERVED =
-  setOf(
-    "explore", "accounts", "direct", "reel", "reels", "p", "tv", "stories", "about", "legal",
-    "login", "signup", "help", "meta", "threads", "developer", "privacy", "terms",
-  )
-
+private val RESERVED = setOf(
+  "explore", "accounts", "direct", "reel", "reels", "p", "tv", "stories", "share", "about", "legal",
+  "login", "signup", "help", "meta", "threads", "developer", "privacy", "terms",
+)
+const val MAX_INPUT_LENGTH = 2048
 private val USERNAME_RE = Regex("^[a-zA-Z0-9._]{1,30}$")
-private val CODE_RE = Regex("^[A-Za-z0-9_-]{1,64}$")
+val CODE_RE = Regex("^[A-Za-z0-9_-]{1,64}$")
+private val DECIMAL_RE = Regex("[0-9]{1,32}")
+const val MAX_EXACT = 9_007_199_254_740_991L
 
-/** Percent-decode one path segment; malformed escapes become InputError. */
-fun safeDecodeSegment(raw: String): String =
-  try {
-    URLDecoder.decode(raw, "UTF-8")
-  } catch (e: Exception) {
-    throw InputError("Malformed percent-encoding in \"$raw\".")
-  }
+fun decimalId(value: Any?, min: Int = 1): String? {
+  val id = when (value) {
+    is String -> value
+    is Int, is Long -> value.toString().takeIf { it.toLong() in 1..MAX_EXACT }
+    else -> null
+  } ?: return null
+  return id.takeIf { it.length >= min && DECIMAL_RE.matches(it) && it.any { c -> c != '0' } }
+}
+
+fun validCursor(value: String) = value.length <= 1024 && value.isNotBlank() && value.none { it.code < 32 || it.code == 127 }
+
+fun safeDecodeSegment(raw: String): String {
+  val decoded = try { URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") }
+    catch (_: IllegalArgumentException) { throw InputError("Invalid URL encoding.") }
+  if ('\uFFFD' in decoded) throw InputError("Invalid URL encoding.")
+  return decoded
+}
 
 fun assertValidUsername(raw: String): String {
-  if (!USERNAME_RE.matches(raw)) {
-    throw InputError("Invalid username \"$raw\". Use letters, numbers, dots, and underscores only.")
-  }
-  if (raw.startsWith(".") || raw.endsWith(".") || raw.contains("..")) {
-    throw InputError("Invalid username \"$raw\". Dots cannot lead, trail, or repeat.")
-  }
+  if (!USERNAME_RE.matches(raw)) throw InputError("Use 1–30 letters, numbers, dots or underscores.")
+  if (raw.startsWith(".") || raw.endsWith(".") || raw.contains("..")) throw InputError("Dots cannot lead, trail or repeat.")
   val lower = raw.lowercase()
-  if (lower in RESERVED) {
-    throw InputError("\"$raw\" is an Instagram page, not a profile.")
-  }
+  if (lower in RESERVED) throw InputError("Enter a profile username.")
   return lower
 }
 
-fun parseCode(raw: String, label: String): String {
-  if (!CODE_RE.matches(raw)) {
-    throw InputError("Invalid $label code \"$raw\".")
-  }
+fun parseCode(raw: String): String {
+  if (!CODE_RE.matches(raw)) throw InputError("Invalid post code.")
   return raw
 }
 
 fun parseInput(rawInput: String): ParsedInput {
+  if (rawInput.length > MAX_INPUT_LENGTH) throw InputError("This link is too long.")
   val raw = rawInput.trim()
-  if (raw.isEmpty()) {
-    throw InputError("Enter a username or an Instagram profile, post, or reel URL.")
+  if (raw.isEmpty()) throw InputError("Enter a username or an Instagram profile, post or reel link.")
+  val scheme = Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(raw)
+  if (!scheme && !Regex("""^(www\.)?instagram\.com(/|$)""", RegexOption.IGNORE_CASE).containsMatchIn(raw)) {
+    return ParsedInput.Profile(assertValidUsername(raw.removePrefix("@")))
   }
-
-  val lowerRaw = raw.lowercase()
-  val looksLikeUrl =
-    lowerRaw.startsWith("http://") || lowerRaw.startsWith("https://") ||
-      lowerRaw.startsWith("www.instagram.com") || lowerRaw.startsWith("instagram.com")
-
-  if (looksLikeUrl) {
-    val withScheme = if (lowerRaw.startsWith("http://") || lowerRaw.startsWith("https://")) raw else "https://$raw"
-    val uri =
-      try {
-        URI(withScheme)
-      } catch (e: Exception) {
-        throw InputError("Could not parse that URL: $raw")
-      }
-    val host = (uri.host ?: "").lowercase().removePrefix("www.")
-    if (host != "instagram.com") {
-      throw InputError("Only instagram.com links work here. Got host \"${uri.host}\".")
+  val invalid = InputError("Unsupported Instagram link.")
+  val uri = try { URI((if (scheme) raw else "https://$raw").substringBefore('?').substringBefore('#')) }
+    catch (_: java.net.URISyntaxException) { throw invalid }
+  if (uri.rawAuthority?.lowercase() !in setOf("instagram.com", "www.instagram.com")) throw invalid
+  val path = uri.rawPath ?: throw invalid
+  val parts = path.removePrefix("/").removeSuffix("/").split('/').map(::safeDecodeSegment)
+  val first = parts.first().lowercase()
+  val second = parts.getOrNull(1).orEmpty()
+  return when (first) {
+    "p", "reel", "reels", "tv" -> {
+      if (parts.size != 2) throw invalid
+      if (first == "p") ParsedInput.Post(parseCode(second)) else ParsedInput.Reel(parseCode(second))
     }
-    val segments = (uri.path ?: "").split("/").filter { it.isNotEmpty() }
-    val firstRaw = segments.getOrNull(0) ?: ""
-    val first = firstRaw.lowercase()
-    if (first == "p" || first == "reel" || first == "reels" || first == "tv") {
-      val code = parseCode(safeDecodeSegment(segments.getOrNull(1) ?: ""), "post")
-      return if (first == "p") ParsedInput.Post(code) else ParsedInput.Reel(code)
+    "stories" -> {
+      if (second.equals("highlights", true) || parts.size > 3 || (parts.size == 3 && !DECIMAL_RE.matches(parts[2]))) throw invalid
+      ParsedInput.Profile(assertValidUsername(second))
     }
-    if (first == "stories") {
-      return ParsedInput.Profile(assertValidUsername(safeDecodeSegment(segments.getOrNull(1) ?: "")))
+    else -> {
+      if (parts.size != 1 && !(parts.size == 2 && second == "reels")) throw invalid
+      ParsedInput.Profile(assertValidUsername(first))
     }
-    if (first.isNotEmpty()) {
-      return ParsedInput.Profile(assertValidUsername(safeDecodeSegment(firstRaw)))
-    }
-    throw InputError("That Instagram URL does not name a profile, post, or reel.")
   }
-
-  if (raw.contains("/") || raw.contains("\\") || raw.any { it.isWhitespace() }) {
-    throw InputError("Enter a plain username, or a full instagram.com URL.")
-  }
-  val stripped = raw.removePrefix("@")
-  return ParsedInput.Profile(assertValidUsername(stripped))
 }
