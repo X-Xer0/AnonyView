@@ -5,6 +5,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readFile, writeFile, rm } from "node:fs/promises";
 import { parsePort } from "../../dist-server/shared/config.js";
+import { startTime } from "./session.mjs";
 const exec=promisify(execFile);
 const drive=(port,...args)=>exec(process.execPath,["scripts/agent/drive.mjs",...args],{
   env:{...process.env,DRIVE_PORT:String(port)},timeout:12000,
@@ -27,6 +28,12 @@ test("startup rejects unrelated live/fixture listeners and stalling health",asyn
 test("strict ports and safe fallback only on omission",()=>{
   for(const raw of ["", "0", "1.0", "+44", " 8","65536","1e3","0123"]) assert.throws(()=>parsePort(raw));
   assert.equal(parsePort(undefined),8787);
+});
+test("a fixture exiting during a proc read counts as gone, permission failures do not",async()=>{
+  const fail = code => async () => { throw Object.assign(Error(code),{code}); };
+  for (const code of ["ENOENT","ESRCH"]) assert.equal(await startTime(process.pid,fail(code)),null);
+  await assert.rejects(startTime(process.pid,fail("EACCES")),{code:"EACCES"});
+  await assert.rejects(startTime(1,fail("ESRCH")),/Invalid recorded PID/);
 });
 test("owned session is reusable and refuses tampered PID without discarding the record",async()=>{
   const listener=createServer();

@@ -29,13 +29,17 @@ async function save(s) {
   await writeFile(tmp, JSON.stringify(s), { mode: 0o600, flag: "wx" });
   await rename(tmp, file);
 }
-async function startTime(pid) {
+export async function startTime(pid, readStat = readFile) {
   if (!Number.isSafeInteger(pid) || pid <= 1) throw Error("Invalid recorded PID");
   try {
-    const stat = await readFile("/proc/" + pid + "/stat", "utf8");
+    const stat = await readStat("/proc/" + pid + "/stat", "utf8");
     const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
     return fields[0] === "Z" ? null : fields[19];
-  } catch (e) { if (e.code === "ENOENT" && process.platform === "linux") return null; throw e; }
+  } catch (e) {
+    // Linux can report ENOENT on open or ESRCH if the process exits before read.
+    if (process.platform === "linux" && (e.code === "ENOENT" || e.code === "ESRCH")) return null;
+    throw e;
+  }
 }
 async function identity(s) {
   if (!s || s.port !== port || s.root !== root || typeof s.run !== "string" || !s.start) throw Error("Unrecognized driver state");
@@ -109,7 +113,8 @@ export async function down(s) {
   if (!s) return;
   await owned(s);
   await identity(s);
-  process.kill(s.pid, "SIGTERM");
+  try { process.kill(s.pid, "SIGTERM"); }
+  catch (e) { if (e.code !== "ESRCH") throw e; }
   for (let i = 0; i < 70; i++) {
     if (await startTime(s.pid) !== s.start) {
       await rm(file, { force: true });
