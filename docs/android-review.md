@@ -25,6 +25,8 @@ An opt-in live check on the same phone first returned 12 posts followed by a non
 
 The first minified fixture run kept all 12 posts after a simulated 503, advanced at the same cursor after explicit retry and reached post 72. A carousel video played to the end, replayed and paused. Back from the carousel, Back from reel 24 and Return to grid restored the previous visible item IDs and bounds exactly. History clearing removed both the recent profile and its shortcut. These are synthetic results. Live service availability varies by network and request.
 
+In the updated Personal build, a fresh offline fixture retained the first 12 posts after the simulated error. One retry and twelve swipes reached the final carousel at post 96. Its second item played to the end. Back restored all 15 visible tiles, including their exact screen coordinates. The installed Personal and Debug APKs matched the local outputs by SHA-256. Screenshots and the grid comparison are stored locally in `.agent/artifacts/older-posts/`.
+
 | Minified 72-post pass | Frames | Frames reported janky | p95 frame | App PSS |
 |---|---:|---:|---:|---:|
 | First run including launch, retry and video | 740 | 16.89% | 44 ms | 86,396 KiB |
