@@ -80,6 +80,8 @@ class PolicyTest {
     val erased = headers.newBuilder().add("Set-Cookie", "csrftoken=x; Max-Age=0; Path=/").build()
     assertNull(anonymousCookie(erased, origin, System.currentTimeMillis()))
     assertNull(anonymousCookie(headers, "https://example.com".toHttpUrl(), 1))
+    assertNull(anonymousCookie(headers, "http://www.instagram.com/".toHttpUrl(), 1))
+    assertNull(anonymousCookie(headers, "https://www.instagram.com:444/".toHttpUrl(), 1))
     assertEquals("instagram.com", redirect(origin, "https://instagram.com/home/").host)
     for (target in listOf("http://www.instagram.com/", "https://www.instagram.com:444/", "//example.com/",
       "https://user@instagram.com/", "/accounts/login/")) {

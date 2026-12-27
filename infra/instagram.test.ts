@@ -88,6 +88,18 @@ describe("metadata dispatch", () => {
     expect(calls).toHaveLength(3);
   });
 
+  it("requests JSON on continuation without forwarding a login cookie or document headers", async () => {
+    const {client,calls} = harness([home(),Response.json({...page,error:null,errors:null})]);
+    await expect(client.page(profile,"posts","cursor",signal())).resolves.toMatchObject({continuation:"end"});
+    expect(calls[0]?.headers.has("cookie")).toBe(false);
+    const query = calls[1]?.headers;
+    expect(query?.get("accept")).toBe("application/json");
+    expect(query?.get("sec-fetch-mode")).toBe("cors");
+    expect(query?.get("sec-fetch-site")).toBe("same-origin");
+    expect(query?.get("sec-fetch-dest")).toBe("empty");
+    expect(query?.get("cookie")).toBe("csrftoken=public; ig_pr=1; ig_vw=1920");
+  });
+
   it("recognizes structured throttling and retries at most once", async () => {
     const result = () => Response.json({...page,errors:[{extensions:{code:"RATE_LIMITED"}}]});
     const {client,calls} = harness([home(),result(),home(),result()]);

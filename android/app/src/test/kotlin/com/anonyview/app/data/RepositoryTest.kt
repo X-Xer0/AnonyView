@@ -66,7 +66,14 @@ class RepositoryTest {
       advanceTimeBy(5000)
       assertEquals(FeedPhase.EXHAUSTED, vm.state.phase)
       assertEquals(listOf("P1", "P2"), vm.state.items.map { it.code })
-      for (request in log.takeLast(2)) assertEquals("first", JSONObject((request.body as FormBody).value(0)).getString("after"))
+      for (request in log.takeLast(2)) {
+        assertEquals("first", JSONObject((request.body as FormBody).value(0)).getString("after"))
+        assertEquals("application/json", request.header("Accept"))
+        assertEquals("empty", request.header("Sec-Fetch-Dest"))
+        assertEquals("same-origin", request.header("Sec-Fetch-Site"))
+        assertEquals("cors", request.header("Sec-Fetch-Mode"))
+        assertEquals("csrftoken=abc; ig_pr=1; ig_vw=1920", request.header("Cookie"))
+      }
       assertEquals(0, replies.size)
     } finally { Dispatchers.resetMain() }
   }
@@ -143,6 +150,21 @@ class RepositoryTest {
     assertEquals(1, log.size)
     advanceTimeBy(600_000)
     assertEquals(Visibility.PUBLIC, repo.feed("sample", TabName.POSTS).profile.value.visibility)
+  }
+
+  @Test fun queuedContinuationNeverSendsInvalidatedAnonymousState() = runTest {
+    val gate = RateGate<Reply>(backgroundScope, elapsed = { testScheduler.currentTime })
+    val client = InstagramClient(gate, script) { time }
+    replies.addAll(listOf(home, Reply(403)))
+    val first = async { failure(UpstreamErrorCode.DENIED) { client.page(owner, TabName.POSTS, "a") } }
+    runCurrent()
+    val second = async { failure(UpstreamErrorCode.BUSY) { client.page(owner, TabName.POSTS, "b") } }
+    first.await()
+    second.await()
+    assertEquals(listOf("/", "/api/graphql"), log.map { it.url.encodedPath })
+    replies.addAll(listOf(home, graph()))
+    assertEquals(Continuation.END, client.page(owner, TabName.POSTS, "b").continuation)
+    assertEquals(2, log.count { it.url.encodedPath == "/" })
   }
 
   @Test fun allPhysicalDispatchesPacedAndFinalThrottleDiscardsAnonymousState() = runTest {

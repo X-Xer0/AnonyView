@@ -30,7 +30,10 @@
     <string name="network_error">Connection interrupted. Check your network and try again.</string>
     <string name="timed_out">The request timed out.</string>
     <string name="upstream_error">Instagram is temporarily unavailable.</string>
-    <string name="rate_limited">Instagram is limiting requests. Wait at least %1$d seconds.</string>
+    <plurals name="rate_limited">
+        <item quantity="one">Instagram is limiting requests. Wait at least %1$d second.</item>
+        <item quantity="other">Instagram is limiting requests. Wait at least %1$d seconds.</item>
+    </plurals>
     <string name="busy">Too many pending requests. Please wait.</string>
     <string name="login_only">Instagram requires login for this content.</string>
     <string name="removed">This content could not be found.</string>

@@ -110,6 +110,8 @@ async function smoke({step,shots,metrics}) {
 async function main([verb,...args]) {
   const [a,b]=args;
   if (verb==="live" && args.length===1) return live(a);
+  if (verb==="live" && [2,3].includes(args.length) && b==="--android") return (await import("./live-android.mjs")).liveAndroid(a,args[2]);
+  if (verb==="live" && [2,3].includes(args.length) && b==="--pages") return (await import("./live-pages.mjs")).livePages(a,args[2]);
   return exclusive(async()=>{
     if (verb==="up" && !args.length) {const {session,created}=await up();return output({up:true,created,port:session.port});}
     if (verb==="down" && !args.length) {await down(await state());return output({down:true});}
@@ -126,7 +128,7 @@ async function main([verb,...args]) {
     if (verb==="shot" && args.length===2 && /^[a-zA-Z0-9_-]+$/.test(a) && /^\/(?:#\/[\w./-]*)?$/.test(b)) {
       return evidence(ctx=>journeys({...ctx,session,shot:[a,b]}));
     }
-    throw Error("Usage: drive up|down|reset|smoke|do <profile|post|story> <id>|expect <key=value>|shot <name> <path>|live <username>");
+    throw Error("Usage: drive up|down|reset|smoke|do <profile|post|story> <id>|expect <key=value>|shot <name> <path>|live <username> [--pages [1-3]|--android [1-3]]");
   });
 }
 await main(process.argv.slice(2)).catch(error=>{

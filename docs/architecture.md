@@ -48,15 +48,22 @@ are limited to 32 MiB per transfer. No permanent copy of a media stream is made.
    Public HTML uses the existing document headers and two display preferences.
    Bootstrap accepts only temporary anonymous request values in memory. No
    Instagram login, session cookie, visitor identity or password is captured.
-3. Media has separate concurrency limits. On Android Coil and Media3 share the
+3. The Android app sends no profile lookups to the web service. Its on-device
+   client uses a document request for the first page and a same-origin JSON
+   request for subsequent pages. The only fixed cookie values describe display
+   preferences. The anonymous anti-forgery token remains in memory. The client
+   passes a verified owner and a cursor for each continuation. After three
+   automatic appends without visible movement, scrolling forward or choosing
+   Load more re-arms paging. A failed or repeated cursor never auto-retries.
+4. Media has separate concurrency limits. On Android Coil and Media3 share the
    guarded OkHttp transport. Video and still timers follow visibility. Only
    the selected item owns playback.
-4. Access requires an exact identity and confirmed visibility. Unknown and
+5. Access requires an exact identity and confirmed visibility. Unknown and
    private results stop dependent loading. A profile change, removal or denial
    invalidates dependent data. Reopening can reuse a verified cached result.
    An explicit refresh goes through the same rate gate. A post URL without
    verified owner context cannot use a stale post.
-5. A successful page commits once. A failed page keeps its cursor for manual
+6. A successful page commits once. A failed page keeps its cursor for manual
    retry. Unknown continuation, repeated cursors and no progress stop automatic
    loading. A verified end is distinct from partial data. Story results
    distinguish verified empty, unsupported media and a failed request.

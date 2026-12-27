@@ -32,8 +32,9 @@ export function staticHandler(dir: string): Handler {
     if (rel) {
       const direct = await file(rel);
       if (direct) return direct;
-      if (path.extname(rel) || !c.req.header("accept")?.includes("text/html") ||
-          !/^(?:u|reel|p)\//.test(rel)) return c.text("Not found.",404);
+      // A dot can be part of a username. Match navigation shapes instead of guessing from a suffix.
+      const navigation = /^(?:u\/[a-zA-Z0-9._]{1,30}(?:\/(?:posts|reels|tagged))?|(?:reel|p)\/[a-zA-Z0-9_-]{1,64})\/?$/.test(rel);
+      if (!navigation || !c.req.header("accept")?.includes("text/html")) return c.text("Not found.",404);
     }
     return await file("index.html") ?? c.text("UI unavailable. Run make build.",503);
   };

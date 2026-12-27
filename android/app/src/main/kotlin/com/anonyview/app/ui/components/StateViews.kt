@@ -59,7 +59,7 @@ fun SkeletonAvatar(size: androidx.compose.ui.unit.Dp = 88.dp) {
 fun ErrorState(
   title: String,
   message: String,
-  onRetry: (() -> Unit)? = null,
+  onRetry: (() -> Unit)?,
   modifier: Modifier = Modifier,
 ) {
   Column(

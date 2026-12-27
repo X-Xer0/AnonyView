@@ -15,11 +15,12 @@ private const val BROWSER =
 private const val HOST = "https://www.instagram.com"
 private const val HTML_CAP = 25L * 1024 * 1024
 private const val JSON_CAP = 10L * 1024 * 1024
+private const val DISPLAY_PREFERENCES = "ig_pr=1; ig_vw=1920"
 private const val TOKEN_TTL = 600_000L
 
 /** Only the anonymous CSRF cookie, for this exact HTTPS origin and path. */
 internal fun anonymousCookie(headers: Headers, origin: HttpUrl, now: Long): Cookie? {
-  if (origin.host != "www.instagram.com") return null
+  if (!origin.isHttps || origin.port != 443 || origin.host != "www.instagram.com") return null
   return Cookie.parseAll(origin, headers)
     .lastOrNull { it.name == "csrftoken" }
     ?.takeIf { it.value.matches(Regex("[A-Za-z0-9_-]{1,256}")) && it.expiresAt > now && it.path == "/" }
@@ -37,19 +38,27 @@ internal fun redirect(base: HttpUrl, location: String?): HttpUrl {
 
 internal fun payloadError(payload: JSONObject): UpstreamErrorCode? {
   val errors = payload.optJSONArray("errors")
-  if (payload.has("errors") && errors == null) return UpstreamErrorCode.BAD_RESPONSE
-  val failures = if (errors != null && errors.length() > 0) {
-    (0 until minOf(100, errors.length())).mapNotNull { errors.optJSONObject(it) }
-  } else if (payload.opt("status") == "fail" || payload.has("error")) listOf(payload)
-  else return null
+  val malformed = !payload.isNull("errors") && errors == null
+  if (!malformed && (errors == null || errors.length() == 0) &&
+    payload.opt("status") != "fail" && payload.isNull("error")) return null
+  val failures = buildList {
+    add(payload)
+    payload.optJSONObject("error")?.let { add(it) }
+    if (errors != null) for (index in 0 until minOf(100, errors.length())) {
+      errors.optJSONObject(index)?.let { add(it) }
+    }
+  }
   val codes = failures.flatMap {
     listOf(it.opt("code"), it.optJSONObject("extensions")?.opt("code"), it.opt("error_type"), it.opt("message"))
-      .mapNotNull { code -> code?.toString()?.trim()?.lowercase() }
+      .filter { code -> code is Number || code is String }
+      .map { code -> code.toString().trim().lowercase() }
   }
   return when {
-    codes.any { it in setOf("login_required", "unauthenticated", "401") } -> UpstreamErrorCode.LOGIN_REQUIRED
+    codes.any { it in setOf("login_required", "login required", "unauthenticated", "401") } -> UpstreamErrorCode.LOGIN_REQUIRED
     codes.any { it in setOf("forbidden", "permission_denied", "403") } -> UpstreamErrorCode.DENIED
-    codes.any { it in setOf("429", "rate_limited", "rate_limit_exceeded", "throttled", "too many requests") } -> UpstreamErrorCode.RATE_LIMITED
+    codes.any { it in setOf("not_found", "404") } -> UpstreamErrorCode.NOT_FOUND
+    malformed || (errors?.length() ?: 0) > 100 -> UpstreamErrorCode.BAD_RESPONSE
+    codes.any { it in setOf("429", "rate_limited", "rate_limit_exceeded", "throttled", "too_many_requests", "too many requests") } -> UpstreamErrorCode.RATE_LIMITED
     else -> UpstreamErrorCode.BAD_RESPONSE
   }
 }
@@ -70,9 +79,14 @@ class InstagramClient(
   @Volatile private var tokens: Tokens? = null
   private val bootstrap = Mutex()
 
-  private suspend fun dispatch(key: String, request: Request, json: Boolean = false, redirects: Boolean = false): Reply =
+  private fun valid(token: Tokens, time: Long) = time - token.issued in 0 until TOKEN_TTL && time < token.csrf.expiresAt
+
+  private suspend fun dispatch(key: String, request: Request, token: Tokens? = null, redirects: Boolean = false): Reply =
     gate.run(key) {
       try {
+        // The previous dispatch may have invalidated a token after this request queued.
+        if (token != null && (tokens !== token || !valid(token, now()))) throw UpstreamException(UpstreamErrorCode.BUSY)
+        val json = token != null
         val reply = transport.fetch(request, if (json) JSON_CAP else HTML_CAP)
         val wait = retryAfterMs(reply.headers["Retry-After"], now())
         when (reply.status) {
@@ -113,7 +127,7 @@ class InstagramClient(
             header("Sec-Fetch-Dest", "document")
             header("Sec-Fetch-Mode", "navigate")
             header("Sec-Fetch-Site", "none")
-            header("Cookie", "ig_pr=1; ig_vw=1920")
+            header("Cookie", DISPLAY_PREFERENCES)
           }
         }.build()
       val reply = dispatch("html:${path.isEmpty()}:$url", request, redirects = true)
@@ -153,7 +167,7 @@ class InstagramClient(
   }
 
   private suspend fun webTokens(): Tokens = bootstrap.withLock {
-    tokens?.takeIf { now() - it.issued in 0 until TOKEN_TTL && now() < it.csrf.expiresAt }?.let { return it }
+    tokens?.takeIf { valid(it, now()) }?.let { return it }
     val (url, reply) = html("")
     val csrf = anonymousCookie(reply.headers, url, now()) ?: throw UpstreamException(UpstreamErrorCode.BAD_RESPONSE)
     val lsd = Regex(""""LSD",\[\],\{[^}]*"token":"([A-Za-z0-9_-]{1,256})"""").find(reply.body)?.groupValues?.get(1)
@@ -163,7 +177,7 @@ class InstagramClient(
   private suspend fun api(key: String, build: Request.Builder.(Tokens) -> Unit): JSONObject {
     val token = webTokens()
     val request = Request.Builder().header("Cookie", "csrftoken=${token.csrf.value}").apply { build(token) }.build()
-    return parseJson(dispatch(key, request, json = true).body)
+    return parseJson(dispatch(key, request, token).body)
   }
 
   suspend fun page(owner: Owner, tab: TabName, after: String?): PageDTO {
@@ -184,6 +198,12 @@ class InstagramClient(
       val form = FormBody.Builder().add("variables", variables.toString()).add("doc_id", query.docId).add("server_timestamps", "true")
       token.lsd?.let { form.add("lsd", it); header("X-FB-LSD", it) }
       url("$HOST/api/graphql").header("User-Agent", BROWSER).header("X-CSRFToken", token.csrf.value)
+        .header("Accept", "application/json")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Sec-Fetch-Dest", "empty")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Cookie", "csrftoken=${token.csrf.value}; $DISPLAY_PREFERENCES")
         .header("Referer", "$HOST/${owner.username}/" + if (tab == TabName.REELS) "reels/" else "").post(form.build())
     }
     val data = payload.optJSONObject("data")

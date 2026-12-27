@@ -103,7 +103,7 @@ fun SearchScreen(
         }
         TextButton(onClick = { clear(true) }) { Text(stringResource(R.string.clear_history)) }
       }
-      (lastProfile ?: recent.names.firstOrNull())?.let { name ->
+      if (recent.enabled) (lastProfile ?: recent.names.firstOrNull())?.let { name ->
         OutlinedButton(onClick = { onOpenProfile(name, TabName.REELS) }) { Text(stringResource(R.string.recent_reels, name)) }
       }
     }

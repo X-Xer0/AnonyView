@@ -16,3 +16,16 @@ flows:
   - { input: "forced colors, recent visits and clearing", evidence: [recents] }
   - { input: "300 tiles twice", evidence: [long-cold, long-warm, perf.json] }
   - { input: "Pages cross-origin media, reload and isolated local histories", evidence: [pages] }
+
+android_offline:
+  command: cd android && ./gradlew :app:connectedDebugAndroidTest
+  journeys:
+    - validationClearAndPrivateProfile
+    - tabOwnerAndRouteSurviveRecreationAndBack
+    - storyHasSeparatePlaybackAndNavigationAndModalBoundary
+    - scrollsPastSixPagesAfterOneExplicitRetryAndRestoresAnchor
+    - keyboardOpensDirectReelAndHistoryControlsClearShortcuts
+    - carouselAndCaptionRemainReachableInLandscape
+manual_only:
+  pages: node scripts/agent/drive.mjs live <public-handle> --pages 3
+  android: node scripts/agent/drive.mjs live <public-handle> --android 2

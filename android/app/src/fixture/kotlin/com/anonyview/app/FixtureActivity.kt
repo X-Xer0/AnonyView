@@ -1,6 +1,12 @@
 package com.anonyview.app
 
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.view.FrameMetrics
+import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -17,26 +23,67 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /** Included only in debug and personal builds. Neither HTTP path can ever open a socket. */
 class FixtureActivity : ComponentActivity() {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var visits = HistoryState()
+  private var runId = UUID.randomUUID().toString()
+  private val offline = OfflineTransport()
+  private var frames = 0L
+  private var totalFrameNanos = 0L
+  private var worstFrameNanos = 0L
+  private val mediaBytes = AtomicLong()
+  private val frameListener = Window.OnFrameMetricsAvailableListener { _, metrics, _ ->
+    val duration = metrics.getMetric(FrameMetrics.TOTAL_DURATION)
+    if (duration > 0) {
+      frames++
+      totalFrameNanos += duration
+      worstFrameNanos = maxOf(worstFrameNanos, duration)
+    }
+  }
   private val fixture by lazy {
     val history = History({ visits }, { visits = it })
-    val store = FileCache(File(cacheDir, "fixtures/${UUID.randomUUID()}"))
-    AnonyRepository(InstagramClient(RateGate(scope), OfflineTransport()), store, history)
+    val store = FileCache(File(cacheDir, "fixtures/$runId"))
+    val gate = RateGate<Reply>(scope)
+    val transport = Transport { request, cap ->
+      val start = SystemClock.elapsedRealtimeNanos()
+      val reply = offline.execute(request, cap)
+      val duration = SystemClock.elapsedRealtimeNanos() - start
+      Log.i("AVFixture", "metadata status=${reply.status} bytes=${reply.body.toByteArray().size} ns=$duration depth=${gate.size}")
+      reply
+    }
+    AnonyRepository(InstagramClient(gate, transport), store, history, trace = { operation, source ->
+      Log.i("AVFixture", "cache operation=$operation result=$source")
+    })
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    savedInstanceState?.getString("run")?.takeIf { runCatching { UUID.fromString(it) }.isSuccess }?.let { runId = it }
+    offline.failOnce = savedInstanceState?.getBoolean("failOnce") ?: true
     enableEdgeToEdge()
+    window.addOnFrameMetricsAvailableListener(frameListener, Handler(Looper.getMainLooper()))
     setContent {
       val media = remember { MediaLoaders(this, mediaClient { chain -> localMedia(chain.request()) }) }
       AnonyViewTheme { Surface { AppRoot(fixture, fixture = media) } }
     }
   }
+  override fun onSaveInstanceState(outState: Bundle) {
+    outState.putString("run", runId)
+    outState.putBoolean("failOnce", offline.failOnce)
+    super.onSaveInstanceState(outState)
+  }
+
+  override fun onStop() {
+    val heap = Runtime.getRuntime().let { it.totalMemory() - it.freeMemory() }
+    Log.i("AVFixture", "frames=$frames totalNs=$totalFrameNanos worstNs=$worstFrameNanos heapBytes=$heap mediaBytes=${mediaBytes.get()}")
+    super.onStop()
+  }
+
   override fun onDestroy() {
+    window.removeOnFrameMetricsAvailableListener(frameListener)
     scope.cancel()
     super.onDestroy()
   }
@@ -56,6 +103,7 @@ class FixtureActivity : ComponentActivity() {
       response.code(200)
       bytes
     }
+    mediaBytes.addAndGet(body.size.toLong())
     return response.body(body.toResponseBody(type.toMediaType())).build()
   }
 }
@@ -64,7 +112,7 @@ private const val STILL = "https://fixture.cdninstagram.com/still.jpg"
 private const val MOVIE = "https://fixture.cdninstagram.com/sample.mp4"
 
 internal class OfflineTransport : Transport {
-  private var failOnce = true
+  @Volatile var failOnce = true
   private fun html(payload: String) =
     Reply(200, """<script type="application/json">{"__bbox":{"result":{"data":$payload}}}</script>""")
   private fun connection(page: Int, reels: Boolean = false): String {
@@ -76,7 +124,7 @@ internal class OfflineTransport : Transport {
       val kind = if (reel) "clips" else "feed"
       """{"node":{"code":"$code","media_type":$type,"product_type":"$kind","display_uri":"$STILL","taken_at":1760000000}}"""
     }
-    return """{"edges":[$rows],"page_info":{"has_next_page":${page < 6},"end_cursor":"${page + 1}"}}"""
+    return """{"edges":[$rows],"page_info":{"has_next_page":${page < 8},"end_cursor":"${page + 1}"}}"""
   }
 
   override suspend fun execute(request: Request, cap: Long): Reply {
@@ -109,7 +157,7 @@ internal class OfflineTransport : Transport {
       path == "/sample/" || path == "/private/" || path == "/empty/" -> {
         val name = path.trim('/')
         val conn = if (name == "empty") """{"edges":[],"page_info":{"has_next_page":false}}""" else connection(1)
-        html("""{"xig_user_by_username":{"username":"$name","id":"42","is_private":${name == "private"},"profile_pic_url":"$STILL","full_name":"Offline sample","is_verified":true,"media_count":72,"follower_count":1400,"following_count":8,"latest_reel_media":${System.currentTimeMillis()/1000},"lox_highlights_connection":{"edges":[{"node":{"id":"12345","title":"Local video","cover_media_thumbnail_url":"$STILL"}}]},"polaris_ordered_timeline_connection":$conn}}""")
+        html("""{"xig_user_by_username":{"username":"$name","id":"42","is_private":${name == "private"},"profile_pic_url":"$STILL","full_name":"Offline sample","is_verified":true,"media_count":96,"follower_count":1400,"following_count":8,"latest_reel_media":${System.currentTimeMillis()/1000},"lox_highlights_connection":{"edges":[{"node":{"id":"12345","title":"Local video","cover_media_thumbnail_url":"$STILL"}}]},"polaris_ordered_timeline_connection":$conn}}""")
       }
       else -> Reply(404)
     }

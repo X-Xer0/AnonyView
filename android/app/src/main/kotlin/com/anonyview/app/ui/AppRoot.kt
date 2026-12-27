@@ -9,6 +9,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -104,34 +105,29 @@ private fun Destinations(repo: AnonyRepository) {
         vm.visible()
       }
     }
-    if (viewer != null && state.phase == FeedPhase.INITIAL) {
-      CircularProgressIndicator()
-      return@key
-    }
     val validOwner = profile?.visibility == Visibility.PUBLIC && profile.userId == ownerId
-    if (viewer != null && !validOwner) LaunchedEffect(viewer) { closeMedia() }
-    if (validOwner) {
-      when (viewer) {
-        Viewer.POST -> { PostScreen(repo, target, profile.owner, ::closeMedia); return@key }
+    val selected = viewer
+    if (selected != null && state.phase == FeedPhase.INITIAL) {
+      CircularProgressIndicator()
+    } else if (selected != null && validOwner) {
+      when (selected) {
+        Viewer.POST -> PostScreen(repo, target, profile.owner, ::closeMedia)
         Viewer.REEL -> {
           val reels = state.items.filter { state.tab == TabName.REELS || it.kind in setOf(MediaKind.REEL, MediaKind.VIDEO) }
             .map { it.code }
           ReelsScreen(repo, if (target in reels) reels else listOf(target), target, profile.owner,
             { target = it }, ::closeMedia)
-          return@key
         }
-        Viewer.STORY -> {
-          StoryScreen(repo, profile.owner, target.ifBlank { null }, ::closeMedia)
-          return@key
-        }
-        null -> Unit
+        Viewer.STORY -> StoryScreen(repo, profile.owner, target.ifBlank { null }, ::closeMedia)
       }
+    } else {
+      if (selected != null) LaunchedEffect(selected) { closeMedia() }
+      ProfileScreen(vm, grid, ::home, { selectedTab -> tab = selectedTab; vm.selectTab(selectedTab) },
+        { item ->
+          val reel = state.tab == TabName.REELS || item.kind == MediaKind.REEL
+          openMedia(if (reel) Viewer.REEL else Viewer.POST, item.code, profile?.owner)
+        }, { highlight -> openMedia(Viewer.STORY, highlight.orEmpty(), profile?.owner) })
     }
-    ProfileScreen(vm, grid, ::home, { selected -> tab = selected; vm.selectTab(selected) },
-      { item ->
-        val reel = state.tab == TabName.REELS || item.kind == MediaKind.REEL
-        openMedia(if (reel) Viewer.REEL else Viewer.POST, item.code, profile?.owner)
-      }, { highlight -> openMedia(Viewer.STORY, highlight.orEmpty(), profile?.owner) })
   }
 }
 
@@ -151,7 +147,9 @@ fun failureText(error: UpstreamException): String {
     UpstreamErrorCode.UNSUPPORTED -> R.string.unsupported
     UpstreamErrorCode.BUSY -> R.string.busy
     UpstreamErrorCode.RATE_LIMITED -> {
-      return stringResource(R.string.rate_limited, (error.retryAfterMs ?: 2_000) / 1000 + 1)
+      val millis = error.retryAfterMs ?: 2_000
+      val seconds = maxOf(1L, millis / 1000 + if (millis % 1000 > 0) 1L else 0L)
+      return pluralStringResource(R.plurals.rate_limited, seconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), seconds)
     }
   }
   return stringResource(code)

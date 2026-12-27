@@ -19,6 +19,11 @@ cd android
 ./gradlew :app:lintDebug :app:assemblePersonal :app:assembleRelease
 ```
 
+The phone runs parsing, queueing, caching and playback locally. The Android
+app never uses Railway, GitHub Pages or a desktop service to fetch content.
+The **AnonyView Personal** launcher opens the minified local build.
+**AnonyView Debug** is the build used by the instrumentation runner.
+
 The [test guide](../docs/android-review.md) describes fixture journeys and
 what still needs device verification. The personal and debug builds have their
 own application IDs. They can coexist with an original install. Neither
@@ -55,3 +60,16 @@ off. The cache has its own clear action. Reopening a post may reuse its
 ten-minute detail record. Refresh requests a new check within the same limits.
 Expired media and restricted responses may still be unavailable. See the
 [cache table](../docs/architecture.md) for freshness and fallback policy.
+
+
+## Diagnosing older posts
+
+The fixture activity is offline. Run the Compose journeys with
+`./gradlew :app:connectedDebugAndroidTest` on a test device. For an explicit
+public live diagnostic, install the debug and instrumentation packages, build
+the web driver dependencies with `npm run build:server` in the repository root
+and run `node scripts/agent/drive.mjs live <public-handle> --android 2`.
+The driver selects USB by default or uses `ANDROID_SERIAL`. Only the Android
+app contacts Instagram. This opt-in diagnostic is limited to three pages and
+reports counts and typed failure stages. It does not use the web API or save
+search history. It is excluded from ordinary offline journeys.

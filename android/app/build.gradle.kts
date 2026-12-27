@@ -91,7 +91,7 @@ dependencies {
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.compose.material3)
-  implementation("androidx.compose.material:material-icons-core")
+  implementation(libs.androidx.compose.icons)
   debugImplementation(libs.androidx.compose.ui.tooling)
 
   // Network + images + video
@@ -105,6 +105,7 @@ dependencies {
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)
   androidTestImplementation(libs.androidx.test.ext.junit)
   androidTestImplementation(libs.androidx.test.runner)
+  androidTestImplementation(libs.androidx.test.espresso)
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   add("personalImplementation", libs.androidx.compose.ui.test.manifest)
 

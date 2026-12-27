@@ -12,14 +12,14 @@ function diagnostic(stage: string, values: Record<string, number | boolean | str
 
 const HOST = "https://www.instagram.com";
 const USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
-// Public HTML is served as document navigation. Only fixed display preferences,
-// never a visitor identifier or authenticated session, accompany that request.
+// Only fixed display preferences are shared by document and continuation requests.
+const DISPLAY_PREFERENCES = "ig_pr=1; ig_vw=1920";
 const DOCUMENT_HEADERS = {
   "Accept-Language": "en-US,en;q=0.9",
   "Sec-Fetch-Dest": "document",
   "Sec-Fetch-Mode": "navigate",
   "Sec-Fetch-Site": "none",
-  Cookie: "ig_pr=1; ig_vw=1920",
+  Cookie: DISPLAY_PREFERENCES,
 };
 const HTML_CAP_BYTES = 25 * 1024 * 1024;
 const JSON_CAP_BYTES = 10 * 1024 * 1024;
@@ -329,7 +329,12 @@ export class InstagramClient implements Metadata {
         headers: {
           "User-Agent": USER_AGENT,
           "Content-Type":"application/x-www-form-urlencoded",
-          Cookie: `csrftoken=${tokens.csrf}`,
+          Accept:"application/json",
+          "Accept-Language":"en-US,en;q=0.9",
+          "Sec-Fetch-Dest":"empty",
+          "Sec-Fetch-Mode":"cors",
+          "Sec-Fetch-Site":"same-origin",
+          Cookie: `csrftoken=${tokens.csrf}; ${DISPLAY_PREFERENCES}`,
           "X-CSRFToken":tokens.csrf,
           ...(tokens.lsd ? {"X-FB-LSD":tokens.lsd} : {}),
           Referer:`${HOST}/${profile.username}/${tab === "reels" ? "reels/" : ""}`,

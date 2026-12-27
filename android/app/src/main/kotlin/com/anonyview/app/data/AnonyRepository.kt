@@ -23,6 +23,7 @@ class AnonyRepository(
   private val now: () -> Long = System::currentTimeMillis,
   private val io: CoroutineDispatcher = Dispatchers.IO,
   private val deadline: Long = 45_000L,
+  private val trace: (String, String) -> Unit = { _, _ -> },
 ) {
   private suspend fun <T : Any> action(block: suspend () -> T): T = withContext(io) {
     withTimeoutOrNull(deadline) { block() } ?: throw UpstreamException(UpstreamErrorCode.TIMEOUT)
@@ -37,9 +38,20 @@ class AnonyRepository(
     }
 
   private fun <T> cached(key: String, ttl: Long, read: (JSONObject) -> T?): Resolved<T>? {
-    val entry = cache.get(key) ?: return null
-    val value = read(entry.data) ?: return null
+    val operation = when (ttl) {
+      TtlMs.PROFILE -> "profile"
+      TtlMs.PAGE -> "page"
+      60_000L -> "story"
+      else -> if (key.contains(":highlight:")) "highlight" else "post"
+    }
+    val entry = cache.get(key)
+    val value = entry?.let { read(it.data) }
+    if (entry == null || value == null) {
+      trace(operation, "miss")
+      return null
+    }
     val source = if (now() - entry.fetchedAt < ttl) Source.CACHE else Source.STALE
+    trace(operation, source.name)
     return Resolved(value, Provenance(entry.fetchedAt, source))
   }
   private fun <T> fresh(value: T) = Resolved(value, Provenance(now(), Source.NETWORK))
@@ -62,7 +74,7 @@ class AnonyRepository(
       currentCoroutineContext().ensureActive()
       cache.remove(negative)
       if (profile.visibility != Visibility.PUBLIC || profile.owner != previous?.value?.owner) {
-        forget(username, previous?.value?.userId ?: profile.userId)
+        forget(username, previous?.value?.userId ?: profile.userId.takeIf { profile.visibility != Visibility.PUBLIC })
       } else {
         val removed = previous.value.highlights.map { it.id } - profile.highlights.map { it.id }.toSet()
         removed.forEach { cache.remove("${profile.owner.prefix()}highlight:$it") }

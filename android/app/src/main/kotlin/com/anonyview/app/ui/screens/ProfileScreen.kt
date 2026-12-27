@@ -14,6 +14,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -45,8 +46,10 @@ fun ProfileScreen(
       snapshotFlow {
         val layout = grid.layoutInfo
         val last = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
-        last >= 0 && last >= layout.totalItemsCount - 4
-      }.collect { if (it) vm.loadMore() }
+        // Wait for the grid to include the newly committed batch before checking its tail.
+        val measured = layout.totalItemsCount == state.items.size + 3
+        if (measured && last >= layout.totalItemsCount - 4) grid.firstVisibleItemIndex else null
+      }.collect { first -> if (first != null) vm.loadMore(firstVisible = first) }
     }
   }
   Column(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -76,7 +79,7 @@ fun ProfileScreen(
     }
     LazyVerticalGrid(columns = GridCells.Fixed(3), state = grid,
       horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp),
-      modifier = Modifier.fillMaxSize()) {
+      modifier = Modifier.fillMaxSize().testTag("profile-grid")) {
       item(span = { GridItemSpan(maxLineSpan) }) {
         ProfileHeader(profile, { showPic = true }, onStory)
       }
